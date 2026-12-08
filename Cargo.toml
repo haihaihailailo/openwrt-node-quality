@@ -1,6 +1,6 @@
 [package]
 name = "node-quality"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "OpenWrt OpenClash node IP purity and dynamic tier optimizer"
 license = "MIT"
@@ -13,6 +13,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-rustcrypto = "0.0.2-alpha"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 urlencoding = "2.1"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = "z"

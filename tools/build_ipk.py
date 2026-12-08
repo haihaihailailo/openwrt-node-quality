@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import pathlib
+import re
 import sys
 import tarfile
 
@@ -17,9 +18,19 @@ OPENWRT_DIR = ROOT / "openwrt"
 DIST_DIR = ROOT / "dist"
 
 PKG_NAME = "luci-app-node-quality"
-PKG_VERSION = "1.0.0-1"
 PKG_ARCH = "aarch64_cortex-a53"
-FIXED_MTIME = 1796730000  # 2026-12-08 确定性构建时间戳
+FIXED_MTIME = 1796730000  # 确定性构建时间戳
+
+
+def read_cargo_version() -> str:
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
+    if not m:
+        raise RuntimeError("Cannot find package version in Cargo.toml")
+    return f"{m.group(1)}-1"
+
+
+PKG_VERSION = read_cargo_version()
 
 BIN_PATH = ROOT / "target" / "aarch64-unknown-linux-musl" / "release" / "node-quality"
 
@@ -166,6 +177,8 @@ def main() -> int:
     ipk_bytes = ipk_path.read_bytes()
     ipk_sha = hashlib.sha256(ipk_bytes).hexdigest()
     bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+    sums_path = DIST_DIR / "SHA256SUMS.txt"
+    sums_path.write_text(f"{ipk_sha}  {ipk_name}\n", encoding="utf-8", newline="\n")
 
     # 回读验证外层与内层全部成员完整可读
     with tarfile.open(ipk_path, mode="r:gz") as outer:

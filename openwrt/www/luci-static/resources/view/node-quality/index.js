@@ -36,8 +36,25 @@ var callSetConfig = rpc.declare({
 	params: [
 		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
 		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
-		'delay_penalty_ms', 'concurrency', 'min_valid_percent', 'auto_reload'
+		'delay_penalty_ms', 'concurrency', 'min_valid_percent', 'auto_reload',
+		'update_repo'
 	]
+});
+
+var callCheckUpdate = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'check_update'
+});
+
+var callUpdateStatus = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'update_status'
+});
+
+var callApplyUpdate = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'apply_update',
+	params: [ 'force' ]
 });
 
 var TIER_ORDER = ['T1', 'T2', 'T3', 'T4a', 'T4b', 'T4c', 'T5', 'T6'];
@@ -68,6 +85,15 @@ var STAGE_MAP = {
 	scoring: '计算 8 档排序',
 	reloading: '重载 OpenClash',
 	error: '上次执行异常'
+};
+var UPDATE_STAGE_MAP = {
+	idle: '空闲',
+	checking: '查询最新版本',
+	downloading: '下载安装包',
+	verifying: '校验 SHA-256',
+	installing: '正在安装',
+	done: '更新完成',
+	error: '更新失败'
 };
 
 return view.extend({
@@ -101,7 +127,11 @@ return view.extend({
 			sortKey: 'rank',
 			sortAsc: true,
 			feedback: null,
-			wasRunning: false
+			wasRunning: false,
+			checkingUpdate: false,
+			updateInfo: null,
+			updateProgress: null,
+			wasUpdating: false
 		};
 
 		var profs = Object.keys((this.state.orders && this.state.orders.profiles) || {});
@@ -157,6 +187,35 @@ return view.extend({
 			}).catch(function() {});
 		}, 2);
 
+		poll.add(function() {
+			if (!self.state.wasUpdating && !(self.state.updateProgress && self.state.updateProgress.running)) {
+				return Promise.resolve();
+			}
+			return callUpdateStatus().then(function(res) {
+				if (!res || !res.ok || !res.update) return;
+				var up = res.update;
+				var still = !!up.running;
+				self.state.updateProgress = up;
+				if (self.state.wasUpdating && !still) {
+					self.state.wasUpdating = false;
+					if (up.stage === 'done') {
+						self.state.updateInfo = null;
+						self.state.feedback = { type: 'ok', text: up.message || '更新完成，请刷新页面生效' };
+					} else if (up.error) {
+						self.state.feedback = { type: 'err', text: '更新失败：' + up.error };
+					}
+					callStatus().then(function(st) {
+						if (st && st.ok) self.state.status = st;
+						self.renderHeader();
+						self.renderBanner();
+					}).catch(function() { self.renderBanner(); });
+				} else {
+					self.renderHeader();
+					self.renderBanner();
+				}
+			}).catch(function() {});
+		}, 2);
+
 		return root;
 	},
 
@@ -187,6 +246,64 @@ return view.extend({
 		});
 	},
 
+	checkUpdate: function() {
+		var self = this;
+		this.state.checkingUpdate = true;
+		this.state.updateInfo = null;
+		this.state.feedback = { type: 'info', text: '正在连接 GitHub Releases 检查新版本...' };
+		this.renderHeader();
+		this.renderBanner();
+		callCheckUpdate().then(function(res) {
+			self.state.checkingUpdate = false;
+			if (!res || !res.ok) {
+				self.state.feedback = { type: 'err', text: '检查更新失败：' + ((res && res.error) || '请求异常') };
+			} else if (res.has_update) {
+				self.state.updateInfo = res;
+				self.state.feedback = null;
+			} else if (res.is_downgrade) {
+				self.state.feedback = { type: 'ok', text: '当前版本 v' + res.current_version + ' 高于远端 Release v' + res.latest_version };
+			} else {
+				self.state.feedback = { type: 'ok', text: '当前 v' + res.current_version + ' 已是最新版本（架构 ' + (res.arch || '-') + '）' };
+			}
+			self.renderHeader();
+			self.renderBanner();
+		}).catch(function(err) {
+			self.state.checkingUpdate = false;
+			self.state.feedback = { type: 'err', text: '检查更新异常：' + String(err) };
+			self.renderHeader();
+			self.renderBanner();
+		});
+	},
+
+	applyUpdate: function() {
+		var self = this;
+		var info = this.state.updateInfo;
+		var label = info ? ('v' + info.latest_version) : '最新版本';
+		if (!window.confirm('确认从 GitHub 下载并安装 ' + label + '？升级过程会强制校验 SHA-256，保留当前配置与缓存。')) {
+			return;
+		}
+		this.state.wasUpdating = true;
+		this.state.updateProgress = { running: true, stage: 'checking', message: '正在启动在线更新...' };
+		this.state.feedback = null;
+		this.renderHeader();
+		this.renderBanner();
+		callApplyUpdate(false).then(function(res) {
+			if (!res || !res.ok) {
+				self.state.wasUpdating = false;
+				self.state.updateProgress = null;
+				self.state.feedback = { type: 'err', text: '启动更新失败：' + ((res && res.error) || '未知错误') };
+			}
+			self.renderHeader();
+			self.renderBanner();
+		}).catch(function(err) {
+			self.state.wasUpdating = false;
+			self.state.updateProgress = null;
+			self.state.feedback = { type: 'err', text: '启动更新异常：' + String(err) };
+			self.renderHeader();
+			self.renderBanner();
+		});
+	},
+
 	renderAll: function() {
 		this.renderHeader();
 		this.renderBanner();
@@ -210,17 +327,25 @@ return view.extend({
 			'v' + (st.version || '1.0.0')
 		];
 
+		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
+
 		var btnRun = E('button', {
 			'class': 'nq-btn nq-btn-primary',
-			'disabled': isRunning ? 'disabled' : null,
+			'disabled': (isRunning || isUpdating) ? 'disabled' : null,
 			'click': function() { self.triggerRun(false); }
 		}, isRunning ? '检测中...' : '立即检测');
 
 		var btnForce = E('button', {
 			'class': 'nq-btn',
-			'disabled': isRunning ? 'disabled' : null,
+			'disabled': (isRunning || isUpdating) ? 'disabled' : null,
 			'click': function() { self.triggerRun(true); }
 		}, '强制刷新');
+
+		var btnUpdate = E('button', {
+			'class': 'nq-btn',
+			'disabled': (this.state.checkingUpdate || isUpdating) ? 'disabled' : null,
+			'click': function() { self.checkUpdate(); }
+		}, isUpdating ? '更新中...' : (this.state.checkingUpdate ? '检查中...' : '检查更新'));
 
 		var btnZash = E('a', {
 			'class': 'nq-btn',
@@ -234,7 +359,7 @@ return view.extend({
 				E('h2', {}, '节点质量优选'),
 				E('div', { 'class': 'nq-meta' }, metaItems.map(function(t) { return E('span', {}, t); }))
 			]),
-			E('div', { 'class': 'nq-actions' }, [btnRun, btnForce, btnZash])
+			E('div', { 'class': 'nq-actions' }, [btnRun, btnForce, btnUpdate, btnZash])
 		]);
 
 		this.headerEl.innerHTML = '';
@@ -242,12 +367,44 @@ return view.extend({
 	},
 
 	renderBanner: function() {
+		var self = this;
 		var st = this.state.status || {};
 		var runSt = st.state || {};
+		var up = this.state.updateProgress;
 		this.bannerEl.innerHTML = '';
 
 		if (st.config_error) {
 			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner nq-err' }, '配置异常：' + st.config_error));
+			return;
+		}
+		if (up && up.running) {
+			var uLabel = UPDATE_STAGE_MAP[up.stage] || up.stage || '更新中';
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner' }, [
+				E('span', {}, '在线更新：' + uLabel + (up.message ? (' · ' + up.message) : ''))
+			]));
+			return;
+		}
+		if (this.state.updateInfo && this.state.updateInfo.has_update) {
+			var info = this.state.updateInfo;
+			var szMb = info.asset_size ? (' (' + (info.asset_size / 1048576).toFixed(2) + ' MB)') : '';
+			var actions = [
+				E('button', {
+					'class': 'nq-btn nq-btn-primary',
+					'click': function() { self.applyUpdate(); }
+				}, '立即更新至 v' + info.latest_version)
+			];
+			if (info.release_url) {
+				actions.push(E('a', {
+					'class': 'nq-btn',
+					'href': info.release_url,
+					'target': '_blank',
+					'rel': 'noopener'
+				}, '查看说明'));
+			}
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner nq-ok' }, [
+				E('span', {}, '发现新版本 v' + info.latest_version + '（当前 v' + info.current_version + '）· ' + (info.asset_name || '缺少匹配架构包') + szMb),
+				E('div', { 'class': 'nq-actions' }, actions)
+			]));
 			return;
 		}
 		if (runSt.running) {
@@ -660,12 +817,21 @@ return view.extend({
 		var c = this.state.config || {
 			enabled: true, cron_enabled: true, cron_hour: 4, cron_minute: 30,
 			cache_ttl_hours: 72, cache_prune_days: 7, max_cache_entries: 2000,
-			delay_penalty_ms: 1500, concurrency: 4, min_valid_percent: 50, auto_reload: true
+			delay_penalty_ms: 1500, concurrency: 4, min_valid_percent: 50, auto_reload: true,
+			update_repo: 'haihaihailailo/openwrt-node-quality'
 		};
 
 		var refs = {};
 		function numField(key, label, min, max) {
 			var inp = E('input', { 'class': 'nq-input', 'type': 'number', 'min': String(min), 'max': String(max), 'value': String(c[key]) });
+			refs[key] = inp;
+			return E('div', { 'class': 'nq-field' }, [
+				E('label', {}, label),
+				inp
+			]);
+		}
+		function textField(key, label, placeholder) {
+			var inp = E('input', { 'class': 'nq-input', 'type': 'text', 'placeholder': placeholder || '', 'value': String(c[key] || '') });
 			refs[key] = inp;
 			return E('div', { 'class': 'nq-field' }, [
 				E('label', {}, label),
@@ -696,14 +862,16 @@ return view.extend({
 					delay_penalty_ms: parseInt(refs.delay_penalty_ms.value, 10),
 					concurrency: parseInt(refs.concurrency.value, 10),
 					min_valid_percent: parseInt(refs.min_valid_percent.value, 10),
-					auto_reload: !!refs.auto_reload.checked
+					auto_reload: !!refs.auto_reload.checked,
+					update_repo: String(refs.update_repo.value || '').trim()
 				};
 				saveBtn.disabled = true;
 				msgBox.innerHTML = '';
 				callSetConfig(
 					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
 					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
-					payload.delay_penalty_ms, payload.concurrency, payload.min_valid_percent, payload.auto_reload
+					payload.delay_penalty_ms, payload.concurrency, payload.min_valid_percent, payload.auto_reload,
+					payload.update_repo
 				).then(function(res) {
 					saveBtn.disabled = false;
 					if (res && res.ok) {
@@ -738,7 +906,8 @@ return view.extend({
 				numField('cache_prune_days', '缓存最长保留 (天, 1-30)', 1, 30),
 				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000),
 				numField('delay_penalty_ms', '高延迟降档阈值 (ms, 200-10000)', 200, 10000),
-				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100)
+				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100),
+				textField('update_repo', 'GitHub 更新仓库 (owner/repo)', 'haihaihailailo/openwrt-node-quality')
 			]),
 			E('div', { 'class': 'nq-actions' }, [saveBtn]),
 			msgBox

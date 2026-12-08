@@ -669,13 +669,14 @@ dependencies = [
 
 [[package]]
 name = "node-quality"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rustls",
  "rustls-rustcrypto",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "ureq",
  "urlencoding",
 ]

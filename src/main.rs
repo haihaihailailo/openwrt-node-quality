@@ -5,6 +5,7 @@ mod model;
 mod quality;
 mod rpc;
 mod runner;
+mod updater;
 
 use crate::config::{load_config, Paths};
 use crate::runner::{run_once, RunOptions};
@@ -13,7 +14,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "node-quality {}\n用法:\n  node-quality run [--no-reload] [--force-refresh] [--force-reload]\n  node-quality hook <yaml_path> [profile_name]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
+        "node-quality {}\n用法:\n  node-quality run [--no-reload] [--force-refresh] [--force-reload]\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -76,6 +77,45 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("node-quality run failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "update" => {
+            let mut apply = false;
+            let mut force = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--apply" => apply = true,
+                    "--force" => force = true,
+                    "--check" => apply = false,
+                    _ => {}
+                }
+            }
+            if apply {
+                match updater::apply_github_update(&paths, force) {
+                    Ok(msg) => {
+                        println!("{msg}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("node-quality update failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                let repo = load_config(&paths)
+                    .map(|c| c.update_repo)
+                    .unwrap_or_else(|_| updater::DEFAULT_UPDATE_REPO.to_string());
+                let arch = updater::detect_opkg_arch();
+                let res = updater::check_github_release(&repo, &arch);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                );
+                if res.ok {
+                    ExitCode::SUCCESS
+                } else {
                     ExitCode::FAILURE
                 }
             }

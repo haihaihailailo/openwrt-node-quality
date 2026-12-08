@@ -4,6 +4,10 @@ use crate::config::{
 use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open};
 use crate::model::OrderDocument;
 use crate::runner::read_state;
+use crate::updater::{
+    check_github_release, detect_opkg_arch, read_update_state, DEFAULT_UPDATE_LOCK,
+    DEFAULT_UPDATE_REPO,
+};
 use serde_json::{json, Value as JsonValue};
 use std::collections::BTreeMap;
 use std::fs;
@@ -68,7 +72,13 @@ pub fn handle_rpc_list() {
             "concurrency": 4,
             "min_valid_percent": 50,
             "auto_reload": true,
-            "max_log_bytes": 1048576
+            "max_log_bytes": 1048576,
+            "update_repo": "owner/repo"
+        },
+        "check_update": {},
+        "update_status": {},
+        "apply_update": {
+            "force": true
         }
     });
     println!("{schema}");
@@ -90,6 +100,9 @@ pub fn handle_rpc_call(method: &str, paths: &Paths) {
         "log" => rpc_log(paths, &args),
         "get_config" => rpc_get_config(paths),
         "set_config" => rpc_set_config(paths, &args),
+        "check_update" => rpc_check_update(paths),
+        "update_status" => rpc_update_status(),
+        "apply_update" => rpc_apply_update(&args),
         _ => json!({ "ok": false, "error": format!("未知方法: {method}") }),
     };
     println!("{resp}");
@@ -314,6 +327,12 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
     if let Some(v) = args.get("max_log_bytes").and_then(JsonValue::as_u64) {
         cfg.max_log_bytes = v;
     }
+    if let Some(v) = args.get("update_repo").and_then(JsonValue::as_str) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            cfg.update_repo = trimmed.to_string();
+        }
+    }
 
     if let Err(e) = save_config(paths, &cfg) {
         return json!({ "ok": false, "error": e });
@@ -324,6 +343,60 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
         "config": cfg,
         "cron_warning": cron_warn
     })
+}
+
+fn rpc_check_update(paths: &Paths) -> JsonValue {
+    let repo = load_config(paths)
+        .map(|c| c.update_repo)
+        .unwrap_or_else(|_| DEFAULT_UPDATE_REPO.to_string());
+    let arch = detect_opkg_arch();
+    let res = check_github_release(&repo, &arch);
+    serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false, "error": "序列化失败" }))
+}
+
+fn rpc_update_status() -> JsonValue {
+    let st = read_update_state();
+    json!({
+        "ok": true,
+        "version": VERSION,
+        "update": st
+    })
+}
+
+fn rpc_apply_update(args: &JsonValue) -> JsonValue {
+    let st = read_update_state();
+    if st.running || Path::new(DEFAULT_UPDATE_LOCK).exists() {
+        return json!({
+            "ok": true,
+            "started": false,
+            "message": "已有更新任务正在执行中"
+        });
+    }
+    let force = args.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
+    let cmd_str = if force {
+        "nohup /usr/bin/node-quality update --apply --force >/dev/null 2>&1 &"
+    } else {
+        "nohup /usr/bin/node-quality update --apply >/dev/null 2>&1 &"
+    };
+    // 脱离 rpcd 进程组后台运行，防止 opkg postinst 重载 rpcd 时中断更新
+    match Command::new("/bin/sh")
+        .args(["-c", cmd_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => json!({
+            "ok": true,
+            "started": true,
+            "message": "已启动 GitHub 在线更新任务"
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "started": false,
+            "error": format!("启动更新任务失败: {e}")
+        }),
+    }
 }
 
 #[cfg(test)]

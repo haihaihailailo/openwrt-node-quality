@@ -10,5 +10,6 @@
   "concurrency": 4,
   "min_valid_percent": 50,
   "auto_reload": true,
-  "max_log_bytes": 1048576
+  "max_log_bytes": 1048576,
+  "update_repo": "haihaihailailo/openwrt-node-quality"
 }

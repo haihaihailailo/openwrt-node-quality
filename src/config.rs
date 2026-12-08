@@ -26,6 +26,7 @@ pub struct AppConfig {
     pub min_valid_percent: u8,
     pub auto_reload: bool,
     pub max_log_bytes: u64,
+    pub update_repo: String,
 }
 
 impl Default for AppConfig {
@@ -43,6 +44,7 @@ impl Default for AppConfig {
             min_valid_percent: 50,
             auto_reload: true,
             max_log_bytes: 1024 * 1024, // 1 MiB
+            update_repo: crate::updater::DEFAULT_UPDATE_REPO.to_string(),
         }
     }
 }
@@ -76,6 +78,7 @@ impl AppConfig {
         if !(65536..=10 * 1024 * 1024).contains(&self.max_log_bytes) {
             return Err("max_log_bytes 必须在 64KiB-10MiB 之间".into());
         }
+        crate::updater::validate_repo_slug(&self.update_repo)?;
         Ok(())
     }
 
