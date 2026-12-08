@@ -1,0 +1,15 @@
+{
+	"luci-app-node-quality": {
+		"description": "Grant access to OpenClash node quality optimizer",
+		"read": {
+			"ubus": {
+				"luci.node-quality": [ "status", "orders", "log", "get_config" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.node-quality": [ "trigger", "set_config" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,770 @@
+'use strict';
+'require view';
+'require rpc';
+'require poll';
+
+var callStatus = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'status'
+});
+
+var callOrders = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'orders'
+});
+
+var callTrigger = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'trigger',
+	params: [ 'force_refresh', 'no_reload', 'force_reload' ]
+});
+
+var callLog = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'log',
+	params: [ 'lines' ]
+});
+
+var callGetConfig = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'get_config'
+});
+
+var callSetConfig = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'set_config',
+	params: [
+		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
+		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
+		'delay_penalty_ms', 'concurrency', 'min_valid_percent', 'auto_reload'
+	]
+});
+
+var TIER_ORDER = ['T1', 'T2', 'T3', 'T4a', 'T4b', 'T4c', 'T5', 'T6'];
+var TIER_DESC = {
+	T1: '住宅纯净',
+	T2: '商宽/移动',
+	T3: '机房干净',
+	T4a: '轻度标记',
+	T4b: '机房代理',
+	T4c: '高风险',
+	T5: '未识别',
+	T6: '超时/不通'
+};
+var TYPE_MAP = {
+	residential: '住宅',
+	business: '商宽',
+	mobile: '移动',
+	hosting: '机房',
+	unknown: '未知',
+	offline: '离线'
+};
+var STAGE_MAP = {
+	idle: '空闲',
+	discovering: '发现节点',
+	delay: '并发测速',
+	probe_ip: '探测出口 IP',
+	query_quality: '6 源质量判定',
+	scoring: '计算 8 档排序',
+	reloading: '重载 OpenClash',
+	error: '上次执行异常'
+};
+
+return view.extend({
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null,
+
+	load: function() {
+		return Promise.all([
+			callStatus().catch(function(e) { return { ok: false, error: String(e) }; }),
+			callOrders().catch(function(e) { return { ok: false, profiles: {} }; }),
+			callGetConfig().catch(function(e) { return { ok: false }; }),
+			callLog(150).catch(function() { return { ok: true, content: '' }; })
+		]);
+	},
+
+	render: function(results) {
+		var self = this;
+		this.state = {
+			status: results[0] || {},
+			orders: results[1] || { profiles: {} },
+			config: (results[2] && results[2].config) || null,
+			configError: (results[2] && results[2].error) || '',
+			logText: (results[3] && results[3].content) || '',
+			activeTab: 'board',
+			activeProfile: '',
+			filterRegion: 'ALL',
+			filterTier: 'ALL',
+			filterRisk: 'ALL',
+			searchText: '',
+			sortKey: 'rank',
+			sortAsc: true,
+			feedback: null,
+			wasRunning: false
+		};
+
+		var profs = Object.keys((this.state.orders && this.state.orders.profiles) || {});
+		var act = (this.state.orders && this.state.orders.active_profile) || (this.state.status && this.state.status.active_profile) || '';
+		this.state.activeProfile = (act && this.state.orders.profiles && this.state.orders.profiles[act]) ? act : (profs[0] || '');
+		this.state.wasRunning = !!(this.state.status && this.state.status.state && this.state.status.state.running);
+
+		var root = E('div', { 'class': 'nq-root' }, [
+			E('link', { 'rel': 'stylesheet', 'href': L.resource('node-quality/style.css') })
+		]);
+		this.rootEl = root;
+		this.headerEl = E('div');
+		this.bannerEl = E('div');
+		this.tabsEl = E('div', { 'class': 'nq-tabs' });
+		this.bodyEl = E('div');
+
+		root.appendChild(this.headerEl);
+		root.appendChild(this.bannerEl);
+		root.appendChild(this.tabsEl);
+		root.appendChild(this.bodyEl);
+
+		this.renderAll();
+
+		poll.add(function() {
+			return callStatus().then(function(st) {
+				if (!st || !st.ok) return;
+				var nowRunning = !!(st.state && st.state.running);
+				var finishedJustNow = self.state.wasRunning && !nowRunning;
+				self.state.status = st;
+				self.state.wasRunning = nowRunning;
+				self.renderHeader();
+				self.renderBanner();
+				if (finishedJustNow || nowRunning) {
+					callLog(150).then(function(lg) {
+						if (lg && lg.ok) {
+							self.state.logText = lg.content || '';
+							if (self.state.activeTab === 'log') self.renderBody();
+						}
+					}).catch(function() {});
+				}
+				if (finishedJustNow) {
+					callOrders().then(function(ord) {
+						if (ord && ord.ok) {
+							self.state.orders = ord;
+							var pkeys = Object.keys(ord.profiles || {});
+							if (!ord.profiles[self.state.activeProfile] && pkeys.length > 0) {
+								self.state.activeProfile = ord.active_profile && ord.profiles[ord.active_profile] ? ord.active_profile : pkeys[0];
+							}
+							self.renderAll();
+						}
+					}).catch(function() {});
+				}
+			}).catch(function() {});
+		}, 2);
+
+		return root;
+	},
+
+	getCurrentProfile: function() {
+		var profiles = (this.state.orders && this.state.orders.profiles) || {};
+		return profiles[this.state.activeProfile] || null;
+	},
+
+	triggerRun: function(forceRefresh) {
+		var self = this;
+		this.state.feedback = { type: 'info', text: forceRefresh ? '正在启动强制刷新（忽略 72h 缓存）...' : '正在启动节点质量检测...' };
+		this.renderBanner();
+		callTrigger(!!forceRefresh, false, false).then(function(res) {
+			if (res && res.ok) {
+				self.state.wasRunning = true;
+				self.state.feedback = { type: 'ok', text: res.message || '检测任务已启动，正在后台执行...' };
+			} else {
+				self.state.feedback = { type: 'err', text: (res && res.error) || '启动失败' };
+			}
+			return callStatus();
+		}).then(function(st) {
+			if (st && st.ok) self.state.status = st;
+			self.renderHeader();
+			self.renderBanner();
+		}).catch(function(err) {
+			self.state.feedback = { type: 'err', text: '调用失败: ' + String(err) };
+			self.renderBanner();
+		});
+	},
+
+	renderAll: function() {
+		this.renderHeader();
+		this.renderBanner();
+		this.renderTabs();
+		this.renderBody();
+	},
+
+	renderHeader: function() {
+		var self = this;
+		var st = this.state.status || {};
+		var runSt = st.state || {};
+		var isRunning = !!runSt.running;
+		var zashUrl = window.location.protocol + '//' + window.location.hostname + ':9090/ui/zashboard/';
+
+		var metaItems = [
+			'当前订阅：' + (st.active_profile || '-'),
+			'内核：' + (st.clash_running ? ('运行中 (PID ' + st.clash_pid + ')') : '未运行'),
+			'并发槽：' + (st.ready_slots || 0) + ' 路',
+			'每日定时：' + (st.cron || '-'),
+			'缓存 IP：' + (st.cache_entries || 0) + ' 条',
+			'v' + (st.version || '1.0.0')
+		];
+
+		var btnRun = E('button', {
+			'class': 'nq-btn nq-btn-primary',
+			'disabled': isRunning ? 'disabled' : null,
+			'click': function() { self.triggerRun(false); }
+		}, isRunning ? '检测中...' : '立即检测');
+
+		var btnForce = E('button', {
+			'class': 'nq-btn',
+			'disabled': isRunning ? 'disabled' : null,
+			'click': function() { self.triggerRun(true); }
+		}, '强制刷新');
+
+		var btnZash = E('a', {
+			'class': 'nq-btn',
+			'href': zashUrl,
+			'target': '_blank',
+			'rel': 'noopener'
+		}, 'Zashboard');
+
+		var node = E('div', { 'class': 'nq-header' }, [
+			E('div', { 'class': 'nq-title-group' }, [
+				E('h2', {}, '节点质量优选'),
+				E('div', { 'class': 'nq-meta' }, metaItems.map(function(t) { return E('span', {}, t); }))
+			]),
+			E('div', { 'class': 'nq-actions' }, [btnRun, btnForce, btnZash])
+		]);
+
+		this.headerEl.innerHTML = '';
+		this.headerEl.appendChild(node);
+	},
+
+	renderBanner: function() {
+		var st = this.state.status || {};
+		var runSt = st.state || {};
+		this.bannerEl.innerHTML = '';
+
+		if (st.config_error) {
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner nq-err' }, '配置异常：' + st.config_error));
+			return;
+		}
+		if (runSt.running) {
+			var pct = runSt.total > 0 ? Math.min(100, Math.round((runSt.done / runSt.total) * 100)) : 12;
+			var stageLabel = STAGE_MAP[runSt.stage] || runSt.stage || '执行中';
+			var progText = runSt.total > 0 ? (stageLabel + ' (' + runSt.done + ' / ' + runSt.total + ')') : stageLabel;
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner' }, [
+				E('span', {}, '正在检测 ' + (runSt.profile || '') + ' · ' + progText),
+				E('div', { 'class': 'nq-progress-wrap' }, [
+					E('div', { 'class': 'nq-progress-bar', 'style': 'width:' + pct + '%' })
+				])
+			]));
+			return;
+		}
+		if (this.state.feedback) {
+			var cls = this.state.feedback.type === 'err' ? 'nq-banner nq-err' : (this.state.feedback.type === 'ok' ? 'nq-banner nq-ok' : 'nq-banner');
+			this.bannerEl.appendChild(E('div', { 'class': cls }, this.state.feedback.text));
+			return;
+		}
+		if (runSt.last_error) {
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner nq-err' }, '上次检测失败 (' + (runSt.finished_at || '') + ')：' + runSt.last_error));
+		} else if (runSt.last_result) {
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner nq-ok' }, '最近结果 (' + (runSt.finished_at || '') + ')：' + runSt.last_result));
+		}
+	},
+
+	renderTabs: function() {
+		var self = this;
+		var tabs = [
+			{ id: 'board', label: '质量看板' },
+			{ id: 'settings', label: '运行设置' },
+			{ id: 'log', label: '运行日志' }
+		];
+		this.tabsEl.innerHTML = '';
+		tabs.forEach(function(t) {
+			self.tabsEl.appendChild(E('button', {
+				'class': 'nq-tab' + (self.state.activeTab === t.id ? ' active' : ''),
+				'click': function() {
+					self.state.activeTab = t.id;
+					self.state.feedback = null;
+					self.renderTabs();
+					self.renderBanner();
+					if (t.id === 'log') {
+						callLog(150).then(function(lg) {
+							if (lg && lg.ok) self.state.logText = lg.content || '';
+							self.renderBody();
+						}).catch(function() { self.renderBody(); });
+					} else {
+						self.renderBody();
+					}
+				}
+			}, t.label));
+		});
+	},
+
+	renderBody: function() {
+		this.bodyEl.innerHTML = '';
+		if (this.state.activeTab === 'board') {
+			this.renderBoard();
+		} else if (this.state.activeTab === 'settings') {
+			this.renderSettings();
+		} else {
+			this.renderLog();
+		}
+	},
+
+	renderBoard: function() {
+		var self = this;
+		var profiles = (this.state.orders && this.state.orders.profiles) || {};
+		var pkeys = Object.keys(profiles);
+
+		if (pkeys.length > 1) {
+			var pBar = E('div', { 'class': 'nq-controls' }, [
+				E('span', { 'style': 'color:var(--nq-muted);font-size:12px;' }, '切换已测订阅：'),
+				E('div', { 'class': 'nq-pills' }, pkeys.map(function(pk) {
+					var suffix = (self.state.orders.active_profile === pk) ? ' (当前)' : '';
+					return E('button', {
+						'class': 'nq-pill' + (self.state.activeProfile === pk ? ' active' : ''),
+						'click': function() {
+							self.state.activeProfile = pk;
+							self.state.filterRegion = 'ALL';
+							self.state.filterTier = 'ALL';
+							self.state.filterRisk = 'ALL';
+							self.renderBody();
+						}
+					}, pk + suffix);
+				}))
+			]);
+			this.bodyEl.appendChild(pBar);
+		}
+
+		var cur = this.getCurrentProfile();
+		if (!cur) {
+			this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, [
+				E('div', { 'class': 'nq-empty' }, '暂无检测数据，点击右上角「立即检测」开始首轮 8 档纯净度分析。')
+			]));
+			return;
+		}
+
+		// 1. 8 档统计卡片
+		var counts = {};
+		TIER_ORDER.forEach(function(t) { counts[t] = 0; });
+		(cur.summary || []).forEach(function(r) { counts[r.tier] = (counts[r.tier] || 0) + 1; });
+
+		var cards = [{ key: 'ALL', label: '正式节点总数', val: (cur.summary || []).length, tier: null }];
+		TIER_ORDER.forEach(function(t) {
+			if (counts[t] > 0 || t === 'T1' || t === 'T2' || t === 'T3' || t === 'T4c') {
+				cards.push({ key: t, label: TIER_DESC[t], val: counts[t], tier: t });
+			}
+		});
+
+		this.bodyEl.appendChild(E('div', { 'class': 'nq-stats' }, cards.map(function(c) {
+			return E('button', {
+				'class': 'nq-stat' + (self.state.filterTier === c.key ? ' selected' : ''),
+				'click': function() {
+					self.state.filterTier = (self.state.filterTier === c.key && c.key !== 'ALL') ? 'ALL' : c.key;
+					self.renderBody();
+				}
+			}, [
+				E('div', { 'class': 'nq-stat-head' }, [
+					E('span', {}, c.label),
+					c.tier ? E('span', { 'class': 'nq-badge nq-b-' + c.tier }, c.tier) : E('span', {}, '')
+				]),
+				E('div', { 'class': 'nq-stat-num' }, String(c.val))
+			]);
+		})));
+
+		// 2. 两栏卡片：AI 固定顺位 + 地区动态分层
+		var smap = {};
+		(cur.summary || []).forEach(function(r) { smap[r.name] = r; });
+
+		var aiOrder = ['美国-AI-自动', '日本-AI-自动', '新加坡-AI-自动'];
+		var aiKeys = aiOrder.filter(function(k) { return cur.ai && cur.ai[k]; });
+		Object.keys(cur.ai || {}).forEach(function(k) { if (aiKeys.indexOf(k) < 0) aiKeys.push(k); });
+
+		var aiBox = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, 'AI 固定顺位组'),
+				E('small', {}, 'Fallback 死守第 1 位，同档粘性防飘 IP')
+			])
+		]);
+		if (aiKeys.length === 0) {
+			aiBox.appendChild(E('div', { 'class': 'nq-empty' }, '暂无 AI 组数据'));
+		} else {
+			aiKeys.forEach(function(k) {
+				var list = cur.ai[k] || [];
+				var item = E('div', { 'class': 'nq-group-item' }, [
+					E('div', { 'class': 'nq-group-head' }, [
+						E('span', {}, k),
+						E('span', { 'class': 'nq-tag' }, 'Fallback · ' + list.length + ' 节点')
+					])
+				]);
+				list.slice(0, 4).forEach(function(nm, idx) {
+					var info = smap[nm] || {};
+					var tier = info.tier || 'T5';
+					var dtxt = info.ai_delay != null ? (info.ai_delay + ' ms') : (info.delay != null ? (info.delay + ' ms') : '-');
+					item.appendChild(E('div', { 'class': 'nq-ai-row' }, [
+						E('span', { 'class': 'nq-rank-num' + (idx === 0 ? ' first' : '') }, String(idx + 1)),
+						E('span', { 'class': 'nq-badge nq-b-' + tier }, tier),
+						E('span', {}, nm),
+						E('span', { 'class': 'nq-mono', 'style': 'color:var(--nq-muted)' }, dtxt)
+					]));
+				});
+				aiBox.appendChild(item);
+			});
+		}
+
+		var regOrder = ['新加坡-自动', '日本-自动', '美国-自动', '香港-自动', '台湾-自动', '越南-自动'];
+		var regKeys = regOrder.filter(function(k) { return cur.regions && cur.regions[k]; });
+		Object.keys(cur.regions || {}).forEach(function(k) { if (regKeys.indexOf(k) < 0) regKeys.push(k); });
+
+		var regBox = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '地区自动分层'),
+				E('small', {}, '检测时间：' + (cur.updated_at || '-'))
+			])
+		]);
+		if (regKeys.length === 0) {
+			regBox.appendChild(E('div', { 'class': 'nq-empty' }, '暂无地区分组数据'));
+		} else {
+			regKeys.forEach(function(k) {
+				var tiers = cur.regions[k] || [];
+				var mode = tiers.length >= 2 ? ('Fallback · ' + tiers.length + ' 级回退') : 'URL-Test · 同档直选';
+				var chainChildren = [];
+				tiers.forEach(function(td, idx) {
+					if (idx > 0) chainChildren.push(E('span', { 'style': 'color:var(--nq-muted)' }, '→'));
+					var cnt = (td.nodes || []).length;
+					var lbl = cnt === 1 ? td.nodes[0] : ((TIER_DESC[td.tier] || td.tier) + '池 (' + cnt + ')');
+					chainChildren.push(E('span', { 'class': 'nq-badge nq-b-' + td.tier }, td.tier));
+					chainChildren.push(E('span', {}, lbl));
+				});
+				regBox.appendChild(E('div', { 'class': 'nq-group-item' }, [
+					E('div', { 'class': 'nq-group-head' }, [
+						E('span', {}, k),
+						E('span', { 'class': 'nq-tag' }, mode)
+					]),
+					E('div', { 'class': 'nq-chain' }, chainChildren)
+				]));
+			});
+		}
+
+		this.bodyEl.appendChild(E('div', { 'class': 'nq-two-col' }, [aiBox, regBox]));
+
+		// 3. 明细表与多条件筛选
+		var seenReg = {};
+		var regionList = ['ALL'];
+		(cur.summary || []).forEach(function(r) {
+			if (r.region && !seenReg[r.region]) { seenReg[r.region] = true; regionList.push(r.region); }
+		});
+
+		var q = (this.state.searchText || '').trim().toLowerCase();
+		var rows = (cur.summary || []).filter(function(r) {
+			if (self.state.filterRegion !== 'ALL' && r.region !== self.state.filterRegion) return false;
+			if (self.state.filterTier !== 'ALL' && r.tier !== self.state.filterTier) return false;
+			if (self.state.filterRisk === 'clean' && r.risk !== 'clean') return false;
+			if (self.state.filterRisk === 'flagged' && (r.risk === 'clean' || r.risk === '-')) return false;
+			if (q) {
+				var hay = [r.region, r.tier, r.name, r.ip, r.org, r.risk, r.type, r.source].join(' ').toLowerCase();
+				if (hay.indexOf(q) < 0) return false;
+			}
+			return true;
+		});
+
+		rows.sort(function(a, b) {
+			var k = self.state.sortKey;
+			var va = a[k], vb = b[k];
+			if (k === 'delay' || k === 'ai_delay' || k === 'rank') {
+				va = (va == null ? 999999 : Number(va));
+				vb = (vb == null ? 999999 : Number(vb));
+				if (va !== vb) return self.state.sortAsc ? (va - vb) : (vb - va);
+				return (a.rank - b.rank) || ((a.delay == null ? 999999 : a.delay) - (b.delay == null ? 999999 : b.delay));
+			}
+			va = String(va == null ? '' : va);
+			vb = String(vb == null ? '' : vb);
+			var cmp = va.localeCompare(vb, 'zh-CN');
+			return self.state.sortAsc ? cmp : -cmp;
+		});
+
+		var hasFilter = this.state.filterRegion !== 'ALL' || this.state.filterTier !== 'ALL' || this.state.filterRisk !== 'ALL' || !!q;
+
+		var riskSel = E('select', {
+			'class': 'nq-select',
+			'change': function(ev) {
+				self.state.filterRisk = ev.target.value;
+				self.renderBody();
+			}
+		}, [
+			E('option', { 'value': 'ALL', 'selected': this.state.filterRisk === 'ALL' ? 'selected' : null }, '全部风险'),
+			E('option', { 'value': 'clean', 'selected': this.state.filterRisk === 'clean' ? 'selected' : null }, '仅纯净'),
+			E('option', { 'value': 'flagged', 'selected': this.state.filterRisk === 'flagged' ? 'selected' : null }, '仅含风险标记')
+		]);
+
+		var searchInput = E('input', {
+			'class': 'nq-input',
+			'type': 'search',
+			'placeholder': '搜索节点 / IP / 归属组织...',
+			'value': this.state.searchText,
+			'input': function(ev) {
+				self.state.searchText = ev.target.value;
+				self.renderTableBodyOnly(rows, cur);
+			}
+		});
+
+		var resetBtn = hasFilter ? E('button', {
+			'class': 'nq-btn',
+			'click': function() {
+				self.state.filterRegion = 'ALL';
+				self.state.filterTier = 'ALL';
+				self.state.filterRisk = 'ALL';
+				self.state.searchText = '';
+				self.renderBody();
+			}
+		}, '清除筛选') : E('span');
+
+		var cols = [
+			{ key: 'region', label: '地区' },
+			{ key: 'rank', label: '档位' },
+			{ key: 'name', label: '节点名称' },
+			{ key: 'delay', label: '常规延迟' },
+			{ key: 'ai_delay', label: 'OpenAI 延迟' },
+			{ key: 'type', label: 'IP 类型' },
+			{ key: 'risk', label: '风险状态' },
+			{ key: 'ip', label: '出口 IP' },
+			{ key: 'org', label: '归属组织' },
+			{ key: 'source', label: '来源' }
+		];
+
+		var thead = E('thead', {}, [
+			E('tr', {}, cols.map(function(col) {
+				var arrow = self.state.sortKey === col.key ? (self.state.sortAsc ? ' ▲' : ' ▼') : '';
+				return E('th', {
+					'click': function() {
+						if (self.state.sortKey === col.key) self.state.sortAsc = !self.state.sortAsc;
+						else { self.state.sortKey = col.key; self.state.sortAsc = true; }
+						self.renderBody();
+					}
+				}, col.label + arrow);
+			}))
+		]);
+
+		this.tbodyEl = E('tbody');
+		this.rowCountEl = E('small');
+		this.fillTableRows(rows, (cur.summary || []).length);
+
+		var tablePanel = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '全部节点纯净度明细'),
+				this.rowCountEl
+			]),
+			E('div', { 'class': 'nq-controls' }, [
+				E('div', { 'class': 'nq-pills' }, regionList.map(function(rg) {
+					return E('button', {
+						'class': 'nq-pill' + (self.state.filterRegion === rg ? ' active' : ''),
+						'click': function() {
+							self.state.filterRegion = rg;
+							self.renderBody();
+						}
+					}, rg === 'ALL' ? '全部地区' : rg);
+				})),
+				riskSel,
+				searchInput,
+				resetBtn
+			]),
+			E('div', { 'class': 'nq-table-box' }, [
+				E('table', { 'class': 'nq-table' }, [thead, this.tbodyEl])
+			])
+		]);
+
+		this.bodyEl.appendChild(tablePanel);
+	},
+
+	renderTableBodyOnly: function(_unused, cur) {
+		var self = this;
+		var q = (this.state.searchText || '').trim().toLowerCase();
+		var rows = (cur.summary || []).filter(function(r) {
+			if (self.state.filterRegion !== 'ALL' && r.region !== self.state.filterRegion) return false;
+			if (self.state.filterTier !== 'ALL' && r.tier !== self.state.filterTier) return false;
+			if (self.state.filterRisk === 'clean' && r.risk !== 'clean') return false;
+			if (self.state.filterRisk === 'flagged' && (r.risk === 'clean' || r.risk === '-')) return false;
+			if (q) {
+				var hay = [r.region, r.tier, r.name, r.ip, r.org, r.risk, r.type, r.source].join(' ').toLowerCase();
+				if (hay.indexOf(q) < 0) return false;
+			}
+			return true;
+		});
+		rows.sort(function(a, b) {
+			var k = self.state.sortKey;
+			var va = a[k], vb = b[k];
+			if (k === 'delay' || k === 'ai_delay' || k === 'rank') {
+				va = (va == null ? 999999 : Number(va));
+				vb = (vb == null ? 999999 : Number(vb));
+				if (va !== vb) return self.state.sortAsc ? (va - vb) : (vb - va);
+				return (a.rank - b.rank) || ((a.delay == null ? 999999 : a.delay) - (b.delay == null ? 999999 : b.delay));
+			}
+			va = String(va == null ? '' : va);
+			vb = String(vb == null ? '' : vb);
+			var cmp = va.localeCompare(vb, 'zh-CN');
+			return self.state.sortAsc ? cmp : -cmp;
+		});
+		this.fillTableRows(rows, (cur.summary || []).length);
+	},
+
+	fillTableRows: function(rows, totalLen) {
+		if (!this.tbodyEl) return;
+		this.tbodyEl.innerHTML = '';
+		if (this.rowCountEl) {
+			this.rowCountEl.textContent = '显示 ' + rows.length + ' / ' + totalLen + ' 条';
+		}
+		if (rows.length === 0) {
+			this.tbodyEl.appendChild(E('tr', {}, [
+				E('td', { 'colspan': '10', 'class': 'nq-empty' }, '无匹配节点')
+			]));
+			return;
+		}
+		rows.forEach(function(r) {
+			var riskCls = r.risk === 'clean' ? 'nq-risk-clean' : (/(Abuser|Tor)/.test(r.risk) ? 'nq-risk-high' : (r.risk === '-' ? '' : 'nq-risk-warn'));
+			var riskTxt = r.risk === 'clean' ? '纯净' : r.risk;
+			var ipEl = r.ip ? E('span', {
+				'class': 'nq-mono nq-copy-ip',
+				'title': '点击复制出口 IP',
+				'click': function(ev) {
+					var target = ev.target;
+					if (navigator.clipboard && navigator.clipboard.writeText) {
+						navigator.clipboard.writeText(r.ip).then(function() {
+							var orig = target.textContent;
+							target.textContent = '已复制';
+							setTimeout(function() { target.textContent = orig; }, 900);
+						}).catch(function() {});
+					}
+				}
+			}, r.ip) : E('span', { 'class': 'nq-mono' }, '-');
+
+			this.tbodyEl.appendChild(E('tr', {}, [
+				E('td', {}, r.region || '-'),
+				E('td', {}, E('span', { 'class': 'nq-badge nq-b-' + r.tier }, r.tier)),
+				E('td', {}, r.name || '-'),
+				E('td', { 'class': 'nq-mono' }, r.delay != null ? (r.delay + ' ms') : '-'),
+				E('td', { 'class': 'nq-mono' }, r.ai_delay != null ? (r.ai_delay + ' ms') : '-'),
+				E('td', {}, TYPE_MAP[r.type] || r.type || '-'),
+				E('td', { 'class': riskCls }, riskTxt),
+				E('td', {}, ipEl),
+				E('td', { 'class': 'nq-org' }, r.org || '-'),
+				E('td', { 'class': 'nq-mono', 'style': 'color:var(--nq-muted)' }, r.source || '-')
+			]));
+		}, this);
+	},
+
+	renderSettings: function() {
+		var self = this;
+		var c = this.state.config || {
+			enabled: true, cron_enabled: true, cron_hour: 4, cron_minute: 30,
+			cache_ttl_hours: 72, cache_prune_days: 7, max_cache_entries: 2000,
+			delay_penalty_ms: 1500, concurrency: 4, min_valid_percent: 50, auto_reload: true
+		};
+
+		var refs = {};
+		function numField(key, label, min, max) {
+			var inp = E('input', { 'class': 'nq-input', 'type': 'number', 'min': String(min), 'max': String(max), 'value': String(c[key]) });
+			refs[key] = inp;
+			return E('div', { 'class': 'nq-field' }, [
+				E('label', {}, label),
+				inp
+			]);
+		}
+		function checkField(key, label) {
+			var inp = E('input', { 'type': 'checkbox', 'checked': c[key] ? 'checked' : null });
+			refs[key] = inp;
+			return E('div', { 'class': 'nq-check-row' }, [
+				inp,
+				E('label', { 'style': 'margin:0;cursor:pointer;' }, label)
+			]);
+		}
+
+		var msgBox = E('div');
+		var saveBtn = E('button', {
+			'class': 'nq-btn nq-btn-primary',
+			'click': function() {
+				var payload = {
+					enabled: !!refs.enabled.checked,
+					cron_enabled: !!refs.cron_enabled.checked,
+					cron_hour: parseInt(refs.cron_hour.value, 10),
+					cron_minute: parseInt(refs.cron_minute.value, 10),
+					cache_ttl_hours: parseInt(refs.cache_ttl_hours.value, 10),
+					cache_prune_days: parseInt(refs.cache_prune_days.value, 10),
+					max_cache_entries: parseInt(refs.max_cache_entries.value, 10),
+					delay_penalty_ms: parseInt(refs.delay_penalty_ms.value, 10),
+					concurrency: parseInt(refs.concurrency.value, 10),
+					min_valid_percent: parseInt(refs.min_valid_percent.value, 10),
+					auto_reload: !!refs.auto_reload.checked
+				};
+				saveBtn.disabled = true;
+				msgBox.innerHTML = '';
+				callSetConfig(
+					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
+					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
+					payload.delay_penalty_ms, payload.concurrency, payload.min_valid_percent, payload.auto_reload
+				).then(function(res) {
+					saveBtn.disabled = false;
+					if (res && res.ok) {
+						self.state.config = res.config;
+						msgBox.appendChild(E('div', { 'class': 'nq-banner nq-ok', 'style': 'margin-top:10px;margin-bottom:0;' }, '设置已保存并同步定时任务'));
+						callStatus().then(function(st) {
+							if (st && st.ok) { self.state.status = st; self.renderHeader(); }
+						}).catch(function() {});
+					} else {
+						msgBox.appendChild(E('div', { 'class': 'nq-banner nq-err', 'style': 'margin-top:10px;margin-bottom:0;' }, '保存失败：' + ((res && res.error) || '参数无效')));
+					}
+				}).catch(function(err) {
+					saveBtn.disabled = false;
+					msgBox.appendChild(E('div', { 'class': 'nq-banner nq-err', 'style': 'margin-top:10px;margin-bottom:0;' }, '保存请求异常：' + String(err)));
+				});
+			}
+		}, '保存设置');
+
+		this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '运行与定时参数'),
+				E('small', {}, '保存至 /etc/openclash/node-quality/config.json')
+			]),
+			E('div', { 'class': 'nq-form-grid' }, [
+				checkField('enabled', '启用节点质量动态优选'),
+				checkField('cron_enabled', '启用每日定时检测'),
+				checkField('auto_reload', '排序变更时自动重载 OpenClash'),
+				numField('cron_hour', '定时小时 (0-23)', 0, 23),
+				numField('cron_minute', '定时分钟 (0-59)', 0, 59),
+				numField('concurrency', '并发探测路数 (1-8)', 1, 8),
+				numField('cache_ttl_hours', 'IP 缓存有效期 (小时, 1-720)', 1, 720),
+				numField('cache_prune_days', '缓存最长保留 (天, 1-30)', 1, 30),
+				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000),
+				numField('delay_penalty_ms', '高延迟降档阈值 (ms, 200-10000)', 200, 10000),
+				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100)
+			]),
+			E('div', { 'class': 'nq-actions' }, [saveBtn]),
+			msgBox
+		]));
+	},
+
+	renderLog: function() {
+		var self = this;
+		var btnRefresh = E('button', {
+			'class': 'nq-btn',
+			'click': function() {
+				callLog(150).then(function(lg) {
+					if (lg && lg.ok) {
+						self.state.logText = lg.content || '';
+						self.renderBody();
+					}
+				}).catch(function() {});
+			}
+		}, '刷新日志');
+
+		this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '最近运行日志 (/tmp/node-quality.log)'),
+				btnRefresh
+			]),
+			E('pre', { 'class': 'nq-log-pre' }, this.state.logText || '暂无日志记录')
+		]));
+	}
+});

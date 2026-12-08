@@ -1,0 +1,50 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+mkdir -p /etc/openclash/node-quality/orders
+chmod 0755 /usr/bin/node-quality /usr/libexec/rpcd/luci.node-quality 2>/dev/null || true
+
+# 1. 幂等接入 OpenClash 自定义覆写钩子（自动兼容升级替换旧版脚本块）
+OV="/etc/openclash/custom/openclash_custom_overwrite.sh"
+if [ -f "$OV" ]; then
+  TMP_OV="${OV}.nq.$$"
+  awk '
+    /^# BEGIN LOCAL NODE QUALITY/ { skip=1; next }
+    /^# END LOCAL NODE QUALITY/ { skip=0; next }
+    !skip { print }
+  ' "$OV" > "$TMP_OV"
+
+  BLOCK='# BEGIN LOCAL NODE QUALITY
+if [ -x "/usr/bin/node-quality" ]; then
+  /usr/bin/node-quality hook "$CONFIG_FILE" || exit 1
+fi
+# END LOCAL NODE QUALITY'
+
+  if grep -q '^exit 0$' "$TMP_OV"; then
+    LAST_EXIT=$(grep -n '^exit 0$' "$TMP_OV" | tail -n 1 | cut -d: -f1)
+    awk -v ln="$LAST_EXIT" -v blk="$BLOCK" '
+      NR == ln { print blk; print "" }
+      { print }
+    ' "$TMP_OV" > "${TMP_OV}.2"
+    mv "${TMP_OV}.2" "$TMP_OV"
+  else
+    printf '\n%s\n' "$BLOCK" >> "$TMP_OV"
+  fi
+  chmod 0755 "$TMP_OV"
+  mv "$TMP_OV" "$OV"
+fi
+
+# 2. 固件升级保留数据目录
+if [ -f /etc/sysupgrade.conf ] && ! grep -Fq '/etc/openclash/node-quality/' /etc/sysupgrade.conf; then
+  printf '/etc/openclash/node-quality/\n' >> /etc/sysupgrade.conf
+fi
+
+# 3. 按当前 config.json 同步定时任务（不覆盖用户自定义时间）
+/usr/bin/node-quality sync-cron >/dev/null 2>&1 || true
+
+# 4. 刷新 LuCI 缓存并重载 rpcd 使菜单与 ubus RPC 生效
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null || true
+rm -rf /tmp/luci-modulecache/ 2>/dev/null || true
+/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+
+exit 0

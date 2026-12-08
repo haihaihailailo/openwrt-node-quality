@@ -1,0 +1,26 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+# 仅在卸载时清理钩子与定时任务，升级保留现状
+if [ "${1:-remove}" = "remove" ]; then
+  OV="/etc/openclash/custom/openclash_custom_overwrite.sh"
+  if [ -f "$OV" ]; then
+    TMP_OV="${OV}.nq.$$"
+    awk '
+      /^# BEGIN LOCAL NODE QUALITY/ { skip=1; next }
+      /^# END LOCAL NODE QUALITY/ { skip=0; next }
+      !skip { print }
+    ' "$OV" > "$TMP_OV"
+    chmod 0755 "$TMP_OV"
+    mv "$TMP_OV" "$OV"
+  fi
+
+  if [ -f /etc/crontabs/root ]; then
+    TMP_CR="/tmp/nq-cron-rm.$$"
+    grep -v 'node-quality' /etc/crontabs/root > "$TMP_CR" || true
+    mv "$TMP_CR" /etc/crontabs/root
+    /etc/init.d/cron reload >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

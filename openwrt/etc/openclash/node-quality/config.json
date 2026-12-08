@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "cron_enabled": true,
+  "cron_hour": 4,
+  "cron_minute": 30,
+  "cache_ttl_hours": 72,
+  "cache_prune_days": 7,
+  "max_cache_entries": 2000,
+  "delay_penalty_ms": 1500,
+  "concurrency": 4,
+  "min_valid_percent": 50,
+  "auto_reload": true,
+  "max_log_bytes": 1048576
+}

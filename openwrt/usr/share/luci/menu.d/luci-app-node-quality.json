@@ -1,0 +1,13 @@
+{
+	"admin/services/node-quality": {
+		"title": "节点质量",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "node-quality/index"
+		},
+		"depends": {
+			"acl": [ "luci-app-node-quality" ]
+		}
+	}
+}

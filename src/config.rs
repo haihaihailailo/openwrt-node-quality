@@ -1,0 +1,282 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_BASE_DIR: &str = "/etc/openclash/node-quality";
+pub const DEFAULT_LOG_FILE: &str = "/tmp/node-quality.log";
+pub const DEFAULT_LOCK_DIR: &str = "/tmp/node-quality.lock";
+pub const DEFAULT_STATE_FILE: &str = "/tmp/node-quality-state.json";
+pub const PROBE_SLOTS: usize = 4;
+pub const PROBE_BASE_PORT: u16 = 17896; // 17896, 17897, 17898, 17899
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub enabled: bool,
+    pub cron_enabled: bool,
+    pub cron_hour: u8,
+    pub cron_minute: u8,
+    pub cache_ttl_hours: u32,
+    pub cache_prune_days: u32,
+    pub max_cache_entries: usize,
+    pub delay_penalty_ms: u32,
+    pub concurrency: usize,
+    pub min_valid_percent: u8,
+    pub auto_reload: bool,
+    pub max_log_bytes: u64,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cron_enabled: true,
+            cron_hour: 4,
+            cron_minute: 30,
+            cache_ttl_hours: 72,
+            cache_prune_days: 7,
+            max_cache_entries: 2000,
+            delay_penalty_ms: 1500,
+            concurrency: 4,
+            min_valid_percent: 50,
+            auto_reload: true,
+            max_log_bytes: 1024 * 1024, // 1 MiB
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cron_hour > 23 {
+            return Err("cron_hour 必须在 0-23 之间".into());
+        }
+        if self.cron_minute > 59 {
+            return Err("cron_minute 必须在 0-59 之间".into());
+        }
+        if !(1..=720).contains(&self.cache_ttl_hours) {
+            return Err("cache_ttl_hours 必须在 1-720 之间".into());
+        }
+        if !(1..=30).contains(&self.cache_prune_days) {
+            return Err("cache_prune_days 必须在 1-30 之间".into());
+        }
+        if !(100..=5000).contains(&self.max_cache_entries) {
+            return Err("max_cache_entries 必须在 100-5000 之间".into());
+        }
+        if !(200..=10000).contains(&self.delay_penalty_ms) {
+            return Err("delay_penalty_ms 必须在 200-10000 之间".into());
+        }
+        if !(1..=8).contains(&self.concurrency) {
+            return Err("concurrency 必须在 1-8 之间".into());
+        }
+        if !(10..=100).contains(&self.min_valid_percent) {
+            return Err("min_valid_percent 必须在 10-100 之间".into());
+        }
+        if !(65536..=10 * 1024 * 1024).contains(&self.max_log_bytes) {
+            return Err("max_log_bytes 必须在 64KiB-10MiB 之间".into());
+        }
+        Ok(())
+    }
+
+    pub fn cache_ttl_secs(&self) -> u64 {
+        u64::from(self.cache_ttl_hours) * 3600
+    }
+
+    pub fn cache_prune_secs(&self) -> u64 {
+        u64::from(self.cache_prune_days) * 86400
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub base_dir: PathBuf,
+    pub log_file: PathBuf,
+    pub lock_dir: PathBuf,
+    pub state_file: PathBuf,
+}
+
+impl Paths {
+    pub fn resolve() -> Self {
+        let base_dir = std::env::var_os("NODE_QUALITY_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_BASE_DIR));
+        let log_file = std::env::var_os("NODE_QUALITY_LOG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_LOG_FILE));
+        let lock_dir = std::env::var_os("NODE_QUALITY_LOCK")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_LOCK_DIR));
+        let state_file = std::env::var_os("NODE_QUALITY_STATE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_FILE));
+        Self {
+            base_dir,
+            log_file,
+            lock_dir,
+            state_file,
+        }
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.base_dir.join("config.json")
+    }
+
+    pub fn cache_file(&self) -> PathBuf {
+        self.base_dir.join("ip_cache.json")
+    }
+
+    pub fn orders_dir(&self) -> PathBuf {
+        self.base_dir.join("orders")
+    }
+
+    pub fn order_file(&self, profile: &str) -> PathBuf {
+        self.orders_dir().join(format!("{profile}.json"))
+    }
+}
+
+pub fn load_config(paths: &Paths) -> Result<AppConfig, String> {
+    let p = paths.config_file();
+    if !p.exists() {
+        return Ok(AppConfig::default());
+    }
+    let raw = fs::read_to_string(&p)
+        .map_err(|e| format!("读取配置文件失败 ({}): {e}", p.display()))?;
+    let cfg: AppConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("配置文件 JSON 损坏，已拒绝静默覆盖 ({}): {e}", p.display()))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub fn save_config(paths: &Paths, cfg: &AppConfig) -> Result<(), String> {
+    cfg.validate()?;
+    let data = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| format!("序列化配置失败: {e}"))?;
+    atomic_write(&paths.config_file(), &data)
+}
+
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        nanos
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时文件失败 ({}): {e}", tmp_path.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("刷盘失败: {e}"))?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("原子替换文件失败 ({}): {e}", path.display())
+    })
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_timestamp_local() -> String {
+    // OpenWrt musl 下调用系统 date 获取本地时区格式化时间，回退 UTC Unix 秒
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("date")
+            .arg("+%Y-%m-%d %H:%M:%S")
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    format!("ts:{}", now_unix())
+}
+
+pub fn rotate_and_append_log(log_path: &Path, max_bytes: u64, line: &str) {
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() >= max_bytes {
+            let keep = (max_bytes / 4).clamp(16 * 1024, 256 * 1024) as usize;
+            if let Ok(bytes) = fs::read(log_path) {
+                let start = bytes.len().saturating_sub(keep);
+                let slice = &bytes[start..];
+                let aligned = slice
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|idx| &slice[idx + 1..])
+                    .unwrap_or(slice);
+                let _ = atomic_write(log_path, aligned);
+            }
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "{} {}", format_timestamp_local(), line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = AppConfig::default();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.cron_hour, 4);
+        assert_eq!(cfg.cron_minute, 30);
+        assert_eq!(cfg.cache_ttl_hours, 72);
+    }
+
+    #[test]
+    fn invalid_config_is_rejected() {
+        let mut cfg = AppConfig::default();
+        cfg.cron_hour = 24;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.concurrency = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.delay_penalty_ms = 50;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn corrupt_config_returns_err_instead_of_resetting() {
+        let tmp = std::env::temp_dir().join(format!("nq_cfg_test_{}", now_unix()));
+        let paths = Paths {
+            base_dir: tmp.clone(),
+            log_file: tmp.join("t.log"),
+            lock_dir: tmp.join("t.lock"),
+            state_file: tmp.join("state.json"),
+        };
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(paths.config_file(), b"{bad json").unwrap();
+        assert!(load_config(&paths).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

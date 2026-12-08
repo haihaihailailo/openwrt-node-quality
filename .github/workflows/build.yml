@@ -1,0 +1,44 @@
+name: Build and Test OpenWrt IPK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain with aarch64-unknown-linux-musl
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Run Rust unit tests
+        run: cargo test --locked
+
+      - name: Validate LuCI JS and JSON files
+        run: |
+          node --check openwrt/www/luci-static/resources/view/node-quality/index.js
+          python3 -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ['openwrt/usr/share/luci/menu.d/luci-app-node-quality.json','openwrt/usr/share/rpcd/acl.d/luci-app-node-quality.json','openwrt/etc/openclash/node-quality/config.json']]"
+
+      - name: Cross-compile aarch64-unknown-linux-musl release binary
+        run: cargo build --release --locked --target aarch64-unknown-linux-musl
+
+      - name: Build and verify OpenWrt IPK
+        run: python3 tools/build_ipk.py
+
+      - name: Upload IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-node-quality-aarch64_cortex-a53
+          path: dist/*.ipk
+          retention-days: 14

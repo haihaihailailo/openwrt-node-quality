@@ -1,0 +1,353 @@
+use crate::config::{
+    atomic_write, load_config, save_config, AppConfig, Paths, PROBE_BASE_PORT, PROBE_SLOTS,
+};
+use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open};
+use crate::model::OrderDocument;
+use crate::runner::read_state;
+use serde_json::{json, Value as JsonValue};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const CRON_FILE: &str = "/etc/crontabs/root";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn sync_crontab(cfg: &AppConfig) -> Result<(), String> {
+    let cron_path = Path::new(CRON_FILE);
+    let existing = fs::read_to_string(cron_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| !l.contains("node-quality"))
+        .map(ToString::to_string)
+        .collect();
+
+    if cfg.enabled && cfg.cron_enabled {
+        lines.push(format!(
+            "{} {} * * * /usr/bin/node-quality run >/dev/null 2>&1",
+            cfg.cron_minute, cfg.cron_hour
+        ));
+    }
+
+    let mut content = lines.join("\n");
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    atomic_write(cron_path, content.as_bytes())?;
+    let _ = Command::new("/etc/init.d/cron")
+        .arg("reload")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+pub fn handle_rpc_list() {
+    let schema = json!({
+        "status": {},
+        "orders": {},
+        "trigger": {
+            "force_refresh": true,
+            "no_reload": true,
+            "force_reload": true
+        },
+        "log": {
+            "lines": 200
+        },
+        "get_config": {},
+        "set_config": {
+            "enabled": true,
+            "cron_enabled": true,
+            "cron_hour": 4,
+            "cron_minute": 30,
+            "cache_ttl_hours": 72,
+            "cache_prune_days": 7,
+            "max_cache_entries": 2000,
+            "delay_penalty_ms": 1500,
+            "concurrency": 4,
+            "min_valid_percent": 50,
+            "auto_reload": true,
+            "max_log_bytes": 1048576
+        }
+    });
+    println!("{schema}");
+}
+
+pub fn handle_rpc_call(method: &str, paths: &Paths) {
+    let mut input = String::new();
+    let _ = io::stdin().read_to_string(&mut input);
+    let args: JsonValue = if input.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&input).unwrap_or_else(|_| json!({}))
+    };
+
+    let resp = match method {
+        "status" => rpc_status(paths),
+        "orders" => rpc_orders(paths),
+        "trigger" => rpc_trigger(paths, &args),
+        "log" => rpc_log(paths, &args),
+        "get_config" => rpc_get_config(paths),
+        "set_config" => rpc_set_config(paths, &args),
+        _ => json!({ "ok": false, "error": format!("未知方法: {method}") }),
+    };
+    println!("{resp}");
+}
+
+pub fn build_status_json(paths: &Paths) -> JsonValue {
+    let state = read_state(paths);
+    let active_profile = active_profile_from_uci().unwrap_or_default();
+    let pid = clash_pid().unwrap_or_default();
+    let ready_slots = (0..PROBE_SLOTS)
+        .filter(|&i| is_loopback_port_open(PROBE_BASE_PORT + i as u16))
+        .count();
+
+    let cache_entries = fs::read_to_string(paths.cache_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
+        .and_then(|v| v.as_object().map(|m| m.len()))
+        .unwrap_or(0);
+    let log_bytes = fs::metadata(&paths.log_file).map(|m| m.len()).unwrap_or(0);
+    let cfg_ok = load_config(paths);
+    let (enabled, cron_text, cfg_err) = match cfg_ok {
+        Ok(c) => (
+            c.enabled,
+            if c.cron_enabled {
+                format!("{:02}:{:02}", c.cron_hour, c.cron_minute)
+            } else {
+                "已关闭".into()
+            },
+            String::new(),
+        ),
+        Err(e) => (false, "-".into(), e),
+    };
+
+    json!({
+        "ok": true,
+        "version": VERSION,
+        "enabled": enabled,
+        "cron": cron_text,
+        "config_error": cfg_err,
+        "active_profile": active_profile,
+        "clash_running": !pid.is_empty(),
+        "clash_pid": pid,
+        "ready_slots": ready_slots,
+        "cache_entries": cache_entries,
+        "log_bytes": log_bytes,
+        "state": state
+    })
+}
+
+fn rpc_status(paths: &Paths) -> JsonValue {
+    build_status_json(paths)
+}
+
+fn rpc_orders(paths: &Paths) -> JsonValue {
+    let mut profiles: BTreeMap<String, JsonValue> = BTreeMap::new();
+    let orders_dir = paths.orders_dir();
+    if let Ok(rd) = fs::read_dir(&orders_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<OrderDocument>(&raw) else {
+                continue;
+            };
+            let name = if doc.profile.is_empty() {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string()
+            } else {
+                doc.profile.clone()
+            };
+            // 仅返回严格白名单可视化字段（无任何敏感凭据）
+            profiles.insert(
+                name,
+                json!({
+                    "profile": doc.profile,
+                    "updated_at": doc.updated_at,
+                    "stats": doc.stats,
+                    "ai": doc.ai,
+                    "regions": doc.regions,
+                    "summary": doc.summary
+                }),
+            );
+        }
+    }
+
+    json!({
+        "ok": true,
+        "active_profile": active_profile_from_uci().unwrap_or_default(),
+        "profiles": profiles
+    })
+}
+
+fn rpc_trigger(paths: &Paths, args: &JsonValue) -> JsonValue {
+    let st = read_state(paths);
+    if st.running || paths.lock_dir.exists() {
+        return json!({
+            "ok": true,
+            "started": false,
+            "message": "已有检测任务正在运行中"
+        });
+    }
+
+    let force_refresh = args
+        .get("force_refresh")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let no_reload = args
+        .get("no_reload")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let force_reload = args
+        .get("force_reload")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let mut cmd_parts = vec!["/usr/bin/node-quality", "run"];
+    if force_refresh {
+        cmd_parts.push("--force-refresh");
+    }
+    if no_reload {
+        cmd_parts.push("--no-reload");
+    }
+    if force_reload {
+        cmd_parts.push("--force-reload");
+    }
+    let shell_cmd = format!("{} >/dev/null 2>&1 &", cmd_parts.join(" "));
+
+    match Command::new("/bin/sh")
+        .args(["-c", &shell_cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => json!({
+            "ok": true,
+            "started": true,
+            "message": if force_refresh { "已启动强制刷新任务" } else { "已启动节点质量检测任务" }
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "started": false,
+            "error": format!("启动检测任务失败: {e}")
+        }),
+    }
+}
+
+fn rpc_log(paths: &Paths, args: &JsonValue) -> JsonValue {
+    let limit = args
+        .get("lines")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(150)
+        .clamp(10, 500) as usize;
+    let raw = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    let all_lines: Vec<&str> = raw.lines().collect();
+    let start = all_lines.len().saturating_sub(limit);
+    let content = all_lines[start..].join("\n");
+    json!({
+        "ok": true,
+        "total_lines": all_lines.len(),
+        "content": content
+    })
+}
+
+fn rpc_get_config(paths: &Paths) -> JsonValue {
+    match load_config(paths) {
+        Ok(cfg) => json!({ "ok": true, "config": cfg }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
+    let mut cfg = match load_config(paths) {
+        Ok(c) => c,
+        Err(_) => AppConfig::default(),
+    };
+    if let Some(v) = args.get("enabled").and_then(JsonValue::as_bool) {
+        cfg.enabled = v;
+    }
+    if let Some(v) = args.get("cron_enabled").and_then(JsonValue::as_bool) {
+        cfg.cron_enabled = v;
+    }
+    if let Some(v) = args.get("cron_hour").and_then(JsonValue::as_u64) {
+        cfg.cron_hour = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("cron_minute").and_then(JsonValue::as_u64) {
+        cfg.cron_minute = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("cache_ttl_hours").and_then(JsonValue::as_u64) {
+        cfg.cache_ttl_hours = v.min(u32::MAX as u64) as u32;
+    }
+    if let Some(v) = args.get("cache_prune_days").and_then(JsonValue::as_u64) {
+        cfg.cache_prune_days = v.min(u32::MAX as u64) as u32;
+    }
+    if let Some(v) = args.get("max_cache_entries").and_then(JsonValue::as_u64) {
+        cfg.max_cache_entries = v as usize;
+    }
+    if let Some(v) = args.get("delay_penalty_ms").and_then(JsonValue::as_u64) {
+        cfg.delay_penalty_ms = v.min(u32::MAX as u64) as u32;
+    }
+    if let Some(v) = args.get("concurrency").and_then(JsonValue::as_u64) {
+        cfg.concurrency = v as usize;
+    }
+    if let Some(v) = args.get("min_valid_percent").and_then(JsonValue::as_u64) {
+        cfg.min_valid_percent = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("auto_reload").and_then(JsonValue::as_bool) {
+        cfg.auto_reload = v;
+    }
+    if let Some(v) = args.get("max_log_bytes").and_then(JsonValue::as_u64) {
+        cfg.max_log_bytes = v;
+    }
+
+    if let Err(e) = save_config(paths, &cfg) {
+        return json!({ "ok": false, "error": e });
+    }
+    let cron_warn = sync_crontab(&cfg).err().unwrap_or_default();
+    json!({
+        "ok": true,
+        "config": cfg,
+        "cron_warning": cron_warn
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::now_unix;
+
+    #[test]
+    fn rpc_get_and_set_config_validates_and_persists() {
+        let tmp = std::env::temp_dir().join(format!("nq_rpc_test_{}", now_unix()));
+        let paths = Paths {
+            base_dir: tmp.clone(),
+            log_file: tmp.join("t.log"),
+            lock_dir: tmp.join("t.lock"),
+            state_file: tmp.join("state.json"),
+        };
+        let bad = rpc_set_config(&paths, &json!({"cron_hour": 99}));
+        assert_eq!(bad["ok"], json!(false));
+
+        let good = rpc_set_config(&paths, &json!({"cron_hour": 3, "cron_minute": 45, "concurrency": 4}));
+        assert_eq!(good["ok"], json!(true));
+        let loaded = rpc_get_config(&paths);
+        assert_eq!(loaded["config"]["cron_hour"], json!(3));
+        assert_eq!(loaded["config"]["cron_minute"], json!(45));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

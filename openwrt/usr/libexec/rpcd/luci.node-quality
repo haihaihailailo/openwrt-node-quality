@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$1" in
+	list)
+		exec /usr/bin/node-quality rpc list
+		;;
+	call)
+		exec /usr/bin/node-quality rpc call "$2"
+		;;
+esac
+exit 1

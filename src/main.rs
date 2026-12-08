@@ -1,0 +1,104 @@
+mod config;
+mod hook;
+mod mihomo;
+mod model;
+mod quality;
+mod rpc;
+mod runner;
+
+use crate::config::{load_config, Paths};
+use crate::runner::{run_once, RunOptions};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!(
+        "node-quality {}\n用法:\n  node-quality run [--no-reload] [--force-refresh] [--force-reload]\n  node-quality hook <yaml_path> [profile_name]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() -> ExitCode {
+    let _ = rustls_rustcrypto::provider().install_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    let paths = Paths::resolve();
+    match args[0].as_str() {
+        "version" | "-V" | "--version" => {
+            println!("node-quality {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "status" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rpc::build_status_json(&paths))
+                    .unwrap_or_else(|_| "{}".into())
+            );
+            ExitCode::SUCCESS
+        }
+        "sync-cron" => match load_config(&paths).and_then(|c| rpc::sync_crontab(&c)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("sync-cron failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "hook" => {
+            if args.len() < 2 {
+                eprintln!("hook requires <yaml_path>");
+                return ExitCode::from(2);
+            }
+            let yaml_path = PathBuf::from(&args[1]);
+            let explicit = args.get(2).map(String::as_str);
+            match hook::run_hook(&yaml_path, explicit, &paths) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("node-quality hook failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "run" => {
+            let mut opts = RunOptions::default();
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--no-reload" => opts.no_reload = true,
+                    "--force-refresh" => opts.force_refresh = true,
+                    "--force-reload" => opts.force_reload = true,
+                    _ => {}
+                }
+            }
+            match run_once(&paths, &opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("node-quality run failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "rpc" => {
+            if args.get(1).map(String::as_str) == Some("list") {
+                rpc::handle_rpc_list();
+                ExitCode::SUCCESS
+            } else if args.get(1).map(String::as_str) == Some("call") {
+                let Some(method) = args.get(2).map(String::as_str) else {
+                    println!("{{\"ok\":false,\"error\":\"missing method\"}}");
+                    return ExitCode::SUCCESS;
+                };
+                rpc::handle_rpc_call(method, &paths);
+                ExitCode::SUCCESS
+            } else {
+                println!("{{\"ok\":false,\"error\":\"invalid rpc subcommand\"}}");
+                ExitCode::from(2)
+            }
+        }
+        _ => {
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
