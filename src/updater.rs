@@ -149,6 +149,50 @@ pub fn detect_opkg_arch() -> String {
     "aarch64_cortex-a53".to_string()
 }
 
+pub fn parse_tag_from_release_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let idx = trimmed.find("/releases/tag/")?;
+    let rest = &trimmed[idx + "/releases/tag/".len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+pub fn pick_asset_from_sha256sums(content: &str, arch: &str) -> Option<String> {
+    let suffix_arch = format!("_{arch}.ipk");
+    let mut fallback: Option<String> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let fname = parts.next()?.trim_start_matches('*');
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let base = Path::new(fname)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fname);
+        if base.starts_with("luci-app-node-quality_") && base.ends_with(&suffix_arch) {
+            return Some(base.to_string());
+        }
+        if fallback.is_none() && base.starts_with("luci-app-node-quality_") && base.ends_with(".ipk") {
+            fallback = Some(base.to_string());
+        }
+    }
+    fallback
+}
+
 pub fn parse_sha256sums(content: &str, target_filename: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
@@ -264,27 +308,119 @@ pub fn check_github_release(repo_slug: &str, arch: &str) -> UpdateCheckResult {
     }
 
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo_slug.trim());
-    let agent = build_direct_tls_agent(15);
-    let (status, raw) = match fetch_with_whitelisted_redirects(&agent, &api_url, 512 * 1024) {
-        Ok(x) => x,
-        Err(e) => {
-            res.error = e;
+    let agent = build_direct_tls_agent(20);
+    match fetch_with_whitelisted_redirects(&agent, &api_url, 512 * 1024) {
+        Ok((200, raw)) => {
+            if populate_from_api_json(&raw, arch, &mut res) {
+                return res;
+            }
+        }
+        Ok((404, _)) => {
+            res.error = "仓库尚未发布任何 Release".into();
             return res;
+        }
+        Ok((status, _)) => {
+            // 共享代理出口常见 GitHub API 403/429 匿名限流，自动降级到官网 302 跳转 + SHA256SUMS 通道
+            if check_github_release_via_web(&agent, repo_slug.trim(), arch, &mut res) {
+                return res;
+            }
+            if res.error.is_empty() {
+                res.error = format!("GitHub API 返回 HTTP {status}");
+            }
+            return res;
+        }
+        Err(api_err) => {
+            if check_github_release_via_web(&agent, repo_slug.trim(), arch, &mut res) {
+                return res;
+            }
+            if res.error.is_empty() {
+                res.error = api_err;
+            }
+            return res;
+        }
+    }
+
+    res
+}
+
+fn check_github_release_via_web(
+    agent: &Agent,
+    repo_slug: &str,
+    arch: &str,
+    res: &mut UpdateCheckResult,
+) -> bool {
+    let latest_url = format!("https://github.com/{repo_slug}/releases/latest");
+    if !is_allowed_https_url(&latest_url) {
+        return false;
+    }
+    let Ok(resp) = agent
+        .get(&latest_url)
+        .header("User-Agent", UA)
+        .call()
+    else {
+        return false;
+    };
+
+    let status = resp.status().as_u16();
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return false;
+    }
+    let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if !is_allowed_https_url(loc) {
+        return false;
+    }
+    let Some(tag) = parse_tag_from_release_location(loc) else {
+        return false;
+    };
+    let Some(cur_sv) = parse_semver(CURRENT_VERSION) else {
+        res.error = "当前版本号格式异常".into();
+        return false;
+    };
+    let Some(lat_sv) = parse_semver(&tag) else {
+        res.error = format!("远端版本号格式异常 ({tag})");
+        return false;
+    };
+
+    let checksums_url = format!("https://github.com/{repo_slug}/releases/download/{tag}/SHA256SUMS.txt");
+    let sums_resp = fetch_with_whitelisted_redirects(agent, &checksums_url, MAX_SUMS_BYTES);
+    let (asset_name, asset_url, final_sums_url) = match sums_resp {
+        Ok((200, bytes)) => {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(nm) = pick_asset_from_sha256sums(&text, arch) {
+                let dl = format!("https://github.com/{repo_slug}/releases/download/{tag}/{nm}");
+                (nm, dl, checksums_url)
+            } else {
+                (String::new(), String::new(), checksums_url)
+            }
+        }
+        _ => {
+            // 即使清单拉取短暂超时，仍允许返回版本检查结果（真正执行更新时会强制校验 SHA256SUMS.txt）
+            let clean_ver = tag.trim_start_matches(['v', 'V']);
+            let guess = format!("luci-app-node-quality_{clean_ver}-1_{arch}.ipk");
+            let dl = format!("https://github.com/{repo_slug}/releases/download/{tag}/{guess}");
+            (guess, dl, checksums_url)
         }
     };
 
-    if status == 404 {
-        res.error = "仓库尚未发布任何 Release".into();
-        return res;
-    }
-    if status != 200 {
-        res.error = format!("GitHub API 返回 HTTP {status}");
-        return res;
-    }
+    res.tag_name = tag.clone();
+    res.latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    res.has_update = lat_sv > cur_sv;
+    res.is_downgrade = lat_sv < cur_sv;
+    res.release_url = format!("https://github.com/{repo_slug}/releases/tag/{tag}");
+    res.asset_name = asset_name;
+    res.asset_url = asset_url;
+    res.checksums_url = final_sums_url;
+    res.error.clear();
+    res.ok = true;
+    true
+}
 
-    let Ok(v) = serde_json::from_slice::<JsonValue>(&raw) else {
+fn populate_from_api_json(raw: &[u8], arch: &str, res: &mut UpdateCheckResult) -> bool {
+    let Ok(v) = serde_json::from_slice::<JsonValue>(raw) else {
         res.error = "解析 GitHub Release JSON 失败".into();
-        return res;
+        return false;
     };
 
     let tag = v
@@ -315,11 +451,11 @@ pub fn check_github_release(repo_slug: &str, arch: &str) -> UpdateCheckResult {
 
     let Some(cur_sv) = parse_semver(CURRENT_VERSION) else {
         res.error = "当前版本号格式异常".into();
-        return res;
+        return false;
     };
     let Some(lat_sv) = parse_semver(&tag) else {
         res.error = format!("远端版本号格式异常 ({tag})");
-        return res;
+        return false;
     };
 
     res.has_update = lat_sv > cur_sv;
@@ -358,7 +494,7 @@ pub fn check_github_release(repo_slug: &str, arch: &str) -> UpdateCheckResult {
     }
 
     res.ok = true;
-    res
+    true
 }
 
 pub fn read_update_state() -> UpdateProgress {
@@ -616,5 +752,31 @@ mod tests {
         assert!(validate_repo_slug("bad/repo/extra").is_err());
         assert!(validate_repo_slug("owner/repo?foo=1").is_err());
         assert!(validate_repo_slug("../evil").is_err());
+    }
+
+    #[test]
+    fn web_redirect_fallback_parses_tag_and_picks_arch_asset() {
+        assert_eq!(
+            parse_tag_from_release_location(
+                "https://github.com/haihaihailailo/openwrt-node-quality/releases/tag/v1.2.1"
+            )
+            .as_deref(),
+            Some("v1.2.1")
+        );
+        assert_eq!(
+            parse_tag_from_release_location("https://github.com/a/b/releases/tag/v1.2.1?foo=1")
+                .as_deref(),
+            Some("v1.2.1")
+        );
+        assert!(parse_tag_from_release_location("https://github.com/a/b/releases").is_none());
+
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!(
+            "{h}  luci-app-node-quality_1.2.1-1_x86_64.ipk\n{h}  luci-app-node-quality_1.2.1-1_aarch64_cortex-a53.ipk\n"
+        );
+        assert_eq!(
+            pick_asset_from_sha256sums(&sums, "aarch64_cortex-a53").as_deref(),
+            Some("luci-app-node-quality_1.2.1-1_aarch64_cortex-a53.ipk")
+        );
     }
 }

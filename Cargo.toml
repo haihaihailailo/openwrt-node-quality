@@ -1,6 +1,6 @@
 [package]
 name = "node-quality"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "OpenWrt OpenClash node IP purity and dynamic tier optimizer"
 license = "MIT"

@@ -51,6 +51,6 @@ python tools/build_ipk.py
 ## 安装与卸载（OpenWrt）
 
 ```sh
-opkg install /tmp/luci-app-node-quality_1.2.0-1_aarch64_cortex-a53.ipk
+opkg install /tmp/luci-app-node-quality_1.2.1-1_aarch64_cortex-a53.ipk
 opkg remove luci-app-node-quality
 ```
