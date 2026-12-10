@@ -76,6 +76,27 @@ fn read_proxy_auth_from_running_yaml(cfg_path: &str) -> Option<String> {
 }
 
 impl MihomoClient {
+    pub fn from_endpoint(
+        base_url: String,
+        secret: String,
+        profile_name: String,
+        proxy_auth: Option<String>,
+    ) -> Self {
+        let agent = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(12)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        Self {
+            base_url,
+            auth_header: format!("Bearer {secret}"),
+            profile_name,
+            proxy_auth,
+            agent,
+        }
+    }
+
     pub fn from_openclash_uci() -> Result<Self, String> {
         if clash_pid().is_none() {
             return Err("OpenClash 内核未运行".into());
@@ -182,6 +203,7 @@ impl MihomoClient {
         };
 
         let mut out = Vec::new();
+        let mut covered = std::collections::HashSet::new();
         for spec in TARGET_REGIONS {
             let Some(members) = all_map
                 .get(spec.manual_group)
@@ -213,6 +235,7 @@ impl MihomoClient {
             let chosen = if !formal.is_empty() { formal } else { real };
 
             for nm in chosen {
+                covered.insert(nm.clone());
                 out.push(DiscoveredNode {
                     region: spec.region.to_string(),
                     manual_group: spec.manual_group.to_string(),
@@ -221,6 +244,46 @@ impl MihomoClient {
                     name: nm,
                 });
             }
+        }
+
+        // 兜底发现未归入 6 大核心地区的有效叶节点（如自建泰国、欧洲节点等），展示在质量看板「其他」分类中
+        let mut other_real: Vec<String> = Vec::new();
+        for (nm, obj) in all_map {
+            if covered.contains(nm) || nm == "DIRECT" || nm == "REJECT" || nm == "GLOBAL" || is_info_node(nm) {
+                continue;
+            }
+            if obj.get("all").is_some_and(|v| !v.is_null()) {
+                continue;
+            }
+            let ptype = obj.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            if matches!(
+                ptype,
+                "" | "Direct" | "Reject" | "RejectDrop" | "Compatible" | "Pass" | "Dns"
+                    | "Selector" | "URLTest" | "Fallback" | "LoadBalance" | "Relay"
+            ) {
+                continue;
+            }
+            other_real.push(nm.clone());
+        }
+        other_real.sort();
+        let other_formal: Vec<String> = other_real
+            .iter()
+            .filter(|nm| !nm.contains("实验性"))
+            .cloned()
+            .collect();
+        let other_chosen = if !other_formal.is_empty() {
+            other_formal
+        } else {
+            other_real
+        };
+        for nm in other_chosen {
+            out.push(DiscoveredNode {
+                region: crate::sandbox::OTHER_REGION.to_string(),
+                manual_group: crate::sandbox::OTHER_MANUAL_GROUP.to_string(),
+                auto_group: String::new(),
+                ai_group: None,
+                name: nm,
+            });
         }
         out
     }

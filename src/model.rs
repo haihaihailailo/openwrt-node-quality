@@ -188,6 +188,12 @@ pub struct RunState {
     pub running: bool,
     pub stage: String,
     pub profile: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub batch_index: usize,
+    #[serde(default)]
+    pub batch_total: usize,
     pub done: usize,
     pub total: usize,
     pub started_at: String,
@@ -202,6 +208,9 @@ impl Default for RunState {
             running: false,
             stage: "idle".into(),
             profile: String::new(),
+            mode: String::new(),
+            batch_index: 0,
+            batch_total: 0,
             done: 0,
             total: 0,
             started_at: String::new(),
@@ -368,9 +377,12 @@ pub fn build_order_document(
         }
     }
 
-    // 1. 常规 6 地区组：按非空档位动态分层
+    // 1. 常规 6 地区组：按非空档位动态分层（其他地区仅展示于 summary 明细，不写入 OpenClash 自动组）
     let mut regions_grouped: BTreeMap<String, Vec<&DiscoveredNode>> = BTreeMap::new();
     for n in nodes {
+        if n.auto_group.is_empty() {
+            continue;
+        }
         regions_grouped
             .entry(n.auto_group.clone())
             .or_default()

@@ -4,6 +4,7 @@ use crate::config::{
 use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open};
 use crate::model::OrderDocument;
 use crate::runner::read_state;
+use crate::sandbox::{discover_available_profiles, validate_profile_name};
 use crate::updater::{
     check_github_release, detect_opkg_arch, read_update_state, DEFAULT_UPDATE_LOCK,
     DEFAULT_UPDATE_REPO,
@@ -28,9 +29,10 @@ pub fn sync_crontab(cfg: &AppConfig) -> Result<(), String> {
         .collect();
 
     if cfg.enabled && cfg.cron_enabled {
+        let extra = if cfg.cron_all_profiles { " --all" } else { "" };
         lines.push(format!(
-            "{} {} * * * /usr/bin/node-quality run >/dev/null 2>&1",
-            cfg.cron_minute, cfg.cron_hour
+            "{} {} * * * /usr/bin/node-quality run{} >/dev/null 2>&1",
+            cfg.cron_minute, cfg.cron_hour, extra
         ));
     }
 
@@ -54,7 +56,9 @@ pub fn handle_rpc_list() {
         "trigger": {
             "force_refresh": true,
             "no_reload": true,
-            "force_reload": true
+            "force_reload": true,
+            "profile": "name",
+            "all_profiles": true
         },
         "log": {
             "lines": 200
@@ -72,6 +76,7 @@ pub fn handle_rpc_list() {
             "concurrency": 4,
             "min_valid_percent": 50,
             "auto_reload": true,
+            "cron_all_profiles": false,
             "max_log_bytes": 1048576,
             "update_repo": "owner/repo"
         },
@@ -136,6 +141,8 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         Err(e) => (false, "-".into(), e),
     };
 
+    let available_count = discover_available_profiles(paths, &active_profile).len();
+
     json!({
         "ok": true,
         "version": VERSION,
@@ -143,6 +150,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         "cron": cron_text,
         "config_error": cfg_err,
         "active_profile": active_profile,
+        "available_profiles_count": available_count,
         "clash_running": !pid.is_empty(),
         "clash_pid": pid,
         "ready_slots": ready_slots,
@@ -200,9 +208,13 @@ fn rpc_orders(paths: &Paths) -> JsonValue {
         }
     }
 
+    let active = active_profile_from_uci().unwrap_or_default();
+    let available = discover_available_profiles(paths, &active);
+
     json!({
         "ok": true,
-        "active_profile": active_profile_from_uci().unwrap_or_default(),
+        "active_profile": active,
+        "available_profiles": available,
         "profiles": profiles
     })
 }
@@ -229,21 +241,82 @@ fn rpc_trigger(paths: &Paths, args: &JsonValue) -> JsonValue {
         .get("force_reload")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let all_profiles = args
+        .get("all_profiles")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let target_profile = args
+        .get("profile")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
-    let mut cmd_parts = vec!["/usr/bin/node-quality", "run"];
+    let active = active_profile_from_uci().unwrap_or_default();
+    if let Some(ref p) = target_profile {
+        if let Err(e) = validate_profile_name(p) {
+            return json!({ "ok": false, "started": false, "error": e });
+        }
+        let available = discover_available_profiles(paths, &active);
+        let known = (!active.is_empty() && p == &active) || available.iter().any(|x| &x.name == p);
+        if !known {
+            return json!({
+                "ok": false,
+                "started": false,
+                "error": format!("未找到可检测的订阅「{p}」")
+            });
+        }
+    }
+
+    // 通过安全位置参数传递，严禁拼接任何用户字符串进入 shell 命令
+    let mut spawn_args: Vec<String> = vec![
+        "-c".into(),
+        "nohup \"$@\" >/dev/null 2>&1 &".into(),
+        "_".into(),
+        "/usr/bin/node-quality".into(),
+        "run".into(),
+    ];
+    if all_profiles {
+        spawn_args.push("--all".into());
+    } else if let Some(ref p) = target_profile {
+        spawn_args.push("--profile".into());
+        spawn_args.push(p.clone());
+    }
     if force_refresh {
-        cmd_parts.push("--force-refresh");
+        spawn_args.push("--force-refresh".into());
     }
     if no_reload {
-        cmd_parts.push("--no-reload");
+        spawn_args.push("--no-reload".into());
     }
     if force_reload {
-        cmd_parts.push("--force-reload");
+        spawn_args.push("--force-reload".into());
     }
-    let shell_cmd = format!("{} >/dev/null 2>&1 &", cmd_parts.join(" "));
+
+    let msg = if all_profiles {
+        if force_refresh {
+            "已启动全部订阅强制刷新任务（非当前订阅自动走隔离沙盒，主网零中断）".to_string()
+        } else {
+            "已启动全部订阅质量检测任务（非当前订阅自动走隔离沙盒，主网零中断）".to_string()
+        }
+    } else if let Some(ref p) = target_profile {
+        let sandbox_hint = if !active.is_empty() && p != &active {
+            "（隔离沙盒，不影响当前上网）"
+        } else {
+            ""
+        };
+        if force_refresh {
+            format!("已启动订阅「{p}」强制刷新任务{sandbox_hint}")
+        } else {
+            format!("已启动订阅「{p}」检测任务{sandbox_hint}")
+        }
+    } else if force_refresh {
+        "已启动强制刷新任务".to_string()
+    } else {
+        "已启动节点质量检测任务".to_string()
+    };
 
     match Command::new("/bin/sh")
-        .args(["-c", &shell_cmd])
+        .args(&spawn_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -252,7 +325,7 @@ fn rpc_trigger(paths: &Paths, args: &JsonValue) -> JsonValue {
         Ok(_) => json!({
             "ok": true,
             "started": true,
-            "message": if force_refresh { "已启动强制刷新任务" } else { "已启动节点质量检测任务" }
+            "message": msg
         }),
         Err(e) => json!({
             "ok": false,
@@ -323,6 +396,9 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
     }
     if let Some(v) = args.get("auto_reload").and_then(JsonValue::as_bool) {
         cfg.auto_reload = v;
+    }
+    if let Some(v) = args.get("cron_all_profiles").and_then(JsonValue::as_bool) {
+        cfg.cron_all_profiles = v;
     }
     if let Some(v) = args.get("max_log_bytes").and_then(JsonValue::as_u64) {
         cfg.max_log_bytes = v;
@@ -412,15 +488,20 @@ mod tests {
             log_file: tmp.join("t.log"),
             lock_dir: tmp.join("t.lock"),
             state_file: tmp.join("state.json"),
+            oc_config_dir: tmp.join("oc_cfg"),
         };
         let bad = rpc_set_config(&paths, &json!({"cron_hour": 99}));
         assert_eq!(bad["ok"], json!(false));
 
-        let good = rpc_set_config(&paths, &json!({"cron_hour": 3, "cron_minute": 45, "concurrency": 4}));
+        let good = rpc_set_config(&paths, &json!({"cron_hour": 3, "cron_minute": 45, "concurrency": 4, "cron_all_profiles": true}));
         assert_eq!(good["ok"], json!(true));
         let loaded = rpc_get_config(&paths);
         assert_eq!(loaded["config"]["cron_hour"], json!(3));
         assert_eq!(loaded["config"]["cron_minute"], json!(45));
+        assert_eq!(loaded["config"]["cron_all_profiles"], json!(true));
+
+        let bad_trig = rpc_trigger(&paths, &json!({"profile": "../bad"}));
+        assert_eq!(bad_trig["ok"], json!(false));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

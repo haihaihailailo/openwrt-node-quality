@@ -5,16 +5,19 @@ mod model;
 mod quality;
 mod rpc;
 mod runner;
+mod sandbox;
 mod updater;
 
 use crate::config::{load_config, Paths};
+use crate::mihomo::active_profile_from_uci;
 use crate::runner::{run_once, RunOptions};
+use crate::sandbox::discover_available_profiles;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "node-quality {}\n用法:\n  node-quality run [--no-reload] [--force-refresh] [--force-reload]\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
+        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -38,6 +41,19 @@ fn main() -> ExitCode {
                 "{}",
                 serde_json::to_string_pretty(&rpc::build_status_json(&paths))
                     .unwrap_or_else(|_| "{}".into())
+            );
+            ExitCode::SUCCESS
+        }
+        "profiles" => {
+            let active = active_profile_from_uci().unwrap_or_default();
+            let list = discover_available_profiles(&paths, &active);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "active_profile": active,
+                    "profiles": list
+                }))
+                .unwrap_or_else(|_| "{}".into())
             );
             ExitCode::SUCCESS
         }
@@ -65,13 +81,29 @@ fn main() -> ExitCode {
         }
         "run" => {
             let mut opts = RunOptions::default();
-            for a in &args[1..] {
-                match a.as_str() {
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
                     "--no-reload" => opts.no_reload = true,
                     "--force-refresh" => opts.force_refresh = true,
                     "--force-reload" => opts.force_reload = true,
-                    _ => {}
+                    "--all" => opts.all_profiles = true,
+                    "--profile" => {
+                        if let Some(val) = args.get(i + 1) {
+                            opts.profile = Some(val.clone());
+                            i += 1;
+                        } else {
+                            eprintln!("--profile 需要提供订阅名称");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--profile=") {
+                            opts.profile = Some(val.to_string());
+                        }
+                    }
                 }
+                i += 1;
             }
             match run_once(&paths, &opts) {
                 Ok(()) => ExitCode::SUCCESS,

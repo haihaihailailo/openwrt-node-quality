@@ -16,7 +16,7 @@ var callOrders = rpc.declare({
 var callTrigger = rpc.declare({
 	object: 'luci.node-quality',
 	method: 'trigger',
-	params: [ 'force_refresh', 'no_reload', 'force_reload' ]
+	params: [ 'force_refresh', 'no_reload', 'force_reload', 'profile', 'all_profiles' ]
 });
 
 var callLog = rpc.declare({
@@ -37,7 +37,7 @@ var callSetConfig = rpc.declare({
 		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
 		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
 		'delay_penalty_ms', 'concurrency', 'min_valid_percent', 'auto_reload',
-		'update_repo'
+		'cron_all_profiles', 'update_repo'
 	]
 });
 
@@ -78,6 +78,7 @@ var TYPE_MAP = {
 };
 var STAGE_MAP = {
 	idle: '空闲',
+	starting_sandbox: '启动隔离沙盒',
 	discovering: '发现节点',
 	delay: '并发测速',
 	probe_ip: '探测出口 IP',
@@ -134,9 +135,10 @@ return view.extend({
 			wasUpdating: false
 		};
 
-		var profs = Object.keys((this.state.orders && this.state.orders.profiles) || {});
+		var plist = this.getProfileList();
 		var act = (this.state.orders && this.state.orders.active_profile) || (this.state.status && this.state.status.active_profile) || '';
-		this.state.activeProfile = (act && this.state.orders.profiles && this.state.orders.profiles[act]) ? act : (profs[0] || '');
+		var hasAct = act && plist.some(function(p) { return p.name === act; });
+		this.state.activeProfile = hasAct ? act : (plist.length > 0 ? plist[0].name : '');
 		this.state.wasRunning = !!(this.state.status && this.state.status.state && this.state.status.state.running);
 
 		var root = E('div', { 'class': 'nq-root' }, [
@@ -176,9 +178,11 @@ return view.extend({
 					callOrders().then(function(ord) {
 						if (ord && ord.ok) {
 							self.state.orders = ord;
-							var pkeys = Object.keys(ord.profiles || {});
-							if (!ord.profiles[self.state.activeProfile] && pkeys.length > 0) {
-								self.state.activeProfile = ord.active_profile && ord.profiles[ord.active_profile] ? ord.active_profile : pkeys[0];
+							var plist2 = self.getProfileList();
+							var stillExists = self.state.activeProfile && plist2.some(function(p) { return p.name === self.state.activeProfile; });
+							if (!stillExists && plist2.length > 0) {
+								var act2 = ord.active_profile || '';
+								self.state.activeProfile = plist2.some(function(p) { return p.name === act2; }) ? act2 : plist2[0].name;
 							}
 							self.renderAll();
 						}
@@ -219,16 +223,82 @@ return view.extend({
 		return root;
 	},
 
+	getProfileList: function() {
+		var ord = this.state.orders || {};
+		var avail = Array.isArray(ord.available_profiles) ? ord.available_profiles : [];
+		var profiles = ord.profiles || {};
+		var active = ord.active_profile || (this.state.status && this.state.status.active_profile) || '';
+		var list = [];
+		var seen = {};
+
+		avail.forEach(function(item) {
+			if (!item || !item.name || seen[item.name]) return;
+			seen[item.name] = true;
+			var doc = profiles[item.name];
+			list.push({
+				name: item.name,
+				is_active: !!item.is_active || (active && item.name === active),
+				has_order: !!doc || !!item.has_order,
+				updated_at: (doc && doc.updated_at) || item.updated_at || '',
+				node_count: doc && Array.isArray(doc.summary) ? doc.summary.length : (item.node_count || 0),
+				available: true
+			});
+		});
+
+		Object.keys(profiles).forEach(function(name) {
+			if (seen[name]) return;
+			seen[name] = true;
+			var doc = profiles[name];
+			list.push({
+				name: name,
+				is_active: !!(active && name === active),
+				has_order: true,
+				updated_at: (doc && doc.updated_at) || '',
+				node_count: doc && Array.isArray(doc.summary) ? doc.summary.length : 0,
+				available: !!(active && name === active)
+			});
+		});
+
+		return list;
+	},
+
+	getSelectedProfileMeta: function() {
+		var plist = this.getProfileList();
+		for (var i = 0; i < plist.length; i++) {
+			if (plist[i].name === this.state.activeProfile) return plist[i];
+		}
+		return null;
+	},
+
 	getCurrentProfile: function() {
 		var profiles = (this.state.orders && this.state.orders.profiles) || {};
 		return profiles[this.state.activeProfile] || null;
 	},
 
-	triggerRun: function(forceRefresh) {
+	triggerRun: function(opts) {
 		var self = this;
-		this.state.feedback = { type: 'info', text: forceRefresh ? '正在启动强制刷新（忽略 72h 缓存）...' : '正在启动节点质量检测...' };
+		var forceRefresh = !!(opts && opts.forceRefresh);
+		var allProfiles = !!(opts && opts.allProfiles);
+		var targetProfile = (opts && opts.profile) ? String(opts.profile) : '';
+
+		var startHint;
+		if (allProfiles) {
+			startHint = '正在启动全部订阅检测（非当前订阅自动走隔离沙盒，全屋零断网）...';
+		} else if (targetProfile) {
+			var active = (this.state.orders && this.state.orders.active_profile) || (this.state.status && this.state.status.active_profile) || '';
+			var isSandbox = active && targetProfile !== active;
+			if (forceRefresh) {
+				startHint = '正在启动订阅「' + targetProfile + '」强制刷新' + (isSandbox ? '（隔离沙盒，不影响当前上网）' : '（忽略 72h 缓存）') + '...';
+			} else {
+				startHint = '正在启动订阅「' + targetProfile + '」检测' + (isSandbox ? '（隔离沙盒，不影响当前上网）' : '') + '...';
+			}
+		} else {
+			startHint = forceRefresh ? '正在启动强制刷新（忽略 72h 缓存）...' : '正在启动节点质量检测...';
+		}
+
+		this.state.feedback = { type: 'info', text: startHint };
 		this.renderBanner();
-		callTrigger(!!forceRefresh, false, false).then(function(res) {
+		callTrigger(forceRefresh, false, false, allProfiles ? '' : targetProfile, allProfiles).then(function(res) {
 			if (res && res.ok) {
 				self.state.wasRunning = true;
 				self.state.feedback = { type: 'ok', text: res.message || '检测任务已启动，正在后台执行...' };
@@ -318,8 +388,15 @@ return view.extend({
 		var isRunning = !!runSt.running;
 		var zashUrl = window.location.protocol + '//' + window.location.hostname + ':9090/ui/zashboard/';
 
+		var plist = this.getProfileList();
+		var availCount = plist.filter(function(p) { return p.available; }).length || st.available_profiles_count || 0;
+		var selectedMeta = this.getSelectedProfileMeta();
+		var selectedName = (selectedMeta && selectedMeta.available) ? selectedMeta.name : '';
+		var selectedIsSandbox = !!(selectedName && st.active_profile && selectedName !== st.active_profile);
+
 		var metaItems = [
-			'当前订阅：' + (st.active_profile || '-'),
+			'当前生效：' + (st.active_profile || '-'),
+			'可用订阅：' + availCount + ' 份',
 			'内核：' + (st.clash_running ? ('运行中 (PID ' + st.clash_pid + ')') : '未运行'),
 			'并发槽：' + (st.ready_slots || 0) + ' 路',
 			'每日定时：' + (st.cron || '-'),
@@ -329,17 +406,33 @@ return view.extend({
 
 		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
 
+		var runLabel = isRunning ? '检测中...' : (selectedIsSandbox ? '沙盒检测此订阅' : '检测此订阅');
 		var btnRun = E('button', {
 			'class': 'nq-btn nq-btn-primary',
+			'title': selectedIsSandbox
+				? ('在隔离沙盒中检测「' + selectedName + '」，不切换不重启 OpenClash')
+				: ('检测订阅「' + (selectedName || st.active_profile || '当前') + '」'),
 			'disabled': (isRunning || isUpdating) ? 'disabled' : null,
-			'click': function() { self.triggerRun(false); }
-		}, isRunning ? '检测中...' : '立即检测');
+			'click': function() { self.triggerRun({ forceRefresh: false, profile: selectedName }); }
+		}, runLabel);
 
 		var btnForce = E('button', {
 			'class': 'nq-btn',
+			'title': '忽略 72 小时 IP 缓存，重新对当前所选订阅进行 6 源质量判定',
 			'disabled': (isRunning || isUpdating) ? 'disabled' : null,
-			'click': function() { self.triggerRun(true); }
+			'click': function() { self.triggerRun({ forceRefresh: true, profile: selectedName }); }
 		}, '强制刷新');
+
+		var actionBtns = [btnRun, btnForce];
+
+		if (availCount > 1) {
+			actionBtns.push(E('button', {
+				'class': 'nq-btn',
+				'title': '依次检测全部 ' + availCount + ' 份订阅，非当前订阅自动走隔离沙盒，不影响上网',
+				'disabled': (isRunning || isUpdating) ? 'disabled' : null,
+				'click': function() { self.triggerRun({ forceRefresh: false, allProfiles: true }); }
+			}, '检测全部'));
+		}
 
 		var btnUpdate = E('button', {
 			'class': 'nq-btn',
@@ -354,12 +447,14 @@ return view.extend({
 			'rel': 'noopener'
 		}, 'Zashboard');
 
+		actionBtns.push(btnUpdate, btnZash);
+
 		var node = E('div', { 'class': 'nq-header' }, [
 			E('div', { 'class': 'nq-title-group' }, [
 				E('h2', {}, '节点质量优选'),
 				E('div', { 'class': 'nq-meta' }, metaItems.map(function(t) { return E('span', {}, t); }))
 			]),
-			E('div', { 'class': 'nq-actions' }, [btnRun, btnForce, btnUpdate, btnZash])
+			E('div', { 'class': 'nq-actions' }, actionBtns)
 		]);
 
 		this.headerEl.innerHTML = '';
@@ -411,8 +506,10 @@ return view.extend({
 			var pct = runSt.total > 0 ? Math.min(100, Math.round((runSt.done / runSt.total) * 100)) : 12;
 			var stageLabel = STAGE_MAP[runSt.stage] || runSt.stage || '执行中';
 			var progText = runSt.total > 0 ? (stageLabel + ' (' + runSt.done + ' / ' + runSt.total + ')') : stageLabel;
+			var modeTag = runSt.mode === 'sandbox' ? ' [隔离沙盒]' : (runSt.mode === 'live' ? ' [现网]' : '');
+			var batchTag = (runSt.batch_total && runSt.batch_total > 1) ? (' (' + (runSt.batch_index || 1) + '/' + runSt.batch_total + ')') : '';
 			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner' }, [
-				E('span', {}, '正在检测 ' + (runSt.profile || '') + ' · ' + progText),
+				E('span', {}, '正在检测 ' + (runSt.profile || '') + modeTag + batchTag + ' · ' + progText),
 				E('div', { 'class': 'nq-progress-wrap' }, [
 					E('div', { 'class': 'nq-progress-bar', 'style': 'width:' + pct + '%' })
 				])
@@ -473,34 +570,75 @@ return view.extend({
 
 	renderBoard: function() {
 		var self = this;
-		var profiles = (this.state.orders && this.state.orders.profiles) || {};
-		var pkeys = Object.keys(profiles);
+		var plist = this.getProfileList();
+		var st = this.state.status || {};
+		var isRunning = !!(st.state && st.state.running);
+		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
 
-		if (pkeys.length > 1) {
-			var pBar = E('div', { 'class': 'nq-controls' }, [
-				E('span', { 'style': 'color:var(--nq-muted);font-size:12px;' }, '切换已测订阅：'),
-				E('div', { 'class': 'nq-pills' }, pkeys.map(function(pk) {
-					var suffix = (self.state.orders.active_profile === pk) ? ' (当前)' : '';
+		if (plist.length > 0) {
+			var pBar = E('div', { 'class': 'nq-panel nq-profile-bar' }, [
+				E('div', { 'class': 'nq-profile-head' }, [
+					E('span', { 'class': 'nq-profile-label' }, '订阅切换'),
+					E('span', { 'class': 'nq-profile-hint' }, '可自由切换查看或沙盒检测任意订阅，不切换也不重启 OpenClash')
+				]),
+				E('div', { 'class': 'nq-pills' }, plist.map(function(pm) {
+					var isSel = self.state.activeProfile === pm.name;
+					var children = [
+						E('span', { 'class': 'nq-dot ' + (pm.has_order ? 'nq-dot-ok' : 'nq-dot-none') }),
+						E('span', {}, pm.name)
+					];
+					if (pm.is_active) {
+						children.push(E('span', { 'class': 'nq-pill-tag' }, '当前'));
+					}
+					if (pm.has_order) {
+						children.push(E('span', { 'class': 'nq-pill-cnt' }, pm.node_count + '节点'));
+					} else {
+						children.push(E('span', { 'class': 'nq-pill-cnt' }, '未测'));
+					}
 					return E('button', {
-						'class': 'nq-pill' + (self.state.activeProfile === pk ? ' active' : ''),
+						'class': 'nq-pill' + (isSel ? ' active' : ''),
+						'title': pm.has_order ? ('最近检测：' + (pm.updated_at || '-')) : '尚未检测，选中后可点击沙盒检测',
 						'click': function() {
-							self.state.activeProfile = pk;
+							self.state.activeProfile = pm.name;
 							self.state.filterRegion = 'ALL';
 							self.state.filterTier = 'ALL';
 							self.state.filterRisk = 'ALL';
+							self.renderHeader();
 							self.renderBody();
 						}
-					}, pk + suffix);
+					}, children);
 				}))
 			]);
 			this.bodyEl.appendChild(pBar);
 		}
 
 		var cur = this.getCurrentProfile();
+		var selMeta = this.getSelectedProfileMeta();
 		if (!cur) {
-			this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, [
-				E('div', { 'class': 'nq-empty' }, '暂无检测数据，点击右上角「立即检测」开始首轮 8 档纯净度分析。')
-			]));
+			var emptyChildren;
+			if (selMeta && selMeta.available) {
+				var isSandbox = !selMeta.is_active;
+				emptyChildren = [
+					E('div', { 'class': 'nq-empty' }, [
+						E('div', {}, '订阅「' + selMeta.name + '」尚未进行质量检测。'),
+						E('div', { 'style': 'margin-top:6px;font-size:12px;' }, isSandbox
+							? '点击下方按钮将自动启动仅回环隔离沙盒完成 8 档纯净度分析，全程不影响当前 OpenClash 与全屋上网。'
+							: '点击下方按钮开始对当前生效订阅进行首轮 8 档纯净度分析。'),
+						E('div', { 'class': 'nq-empty-actions' }, [
+							E('button', {
+								'class': 'nq-btn nq-btn-primary',
+								'disabled': (isRunning || isUpdating) ? 'disabled' : null,
+								'click': function() { self.triggerRun({ forceRefresh: false, profile: selMeta.name }); }
+							}, isRunning ? '检测中...' : (isSandbox ? ('沙盒检测「' + selMeta.name + '」') : ('立即检测「' + selMeta.name + '」')))
+						])
+					])
+				];
+			} else {
+				emptyChildren = [
+					E('div', { 'class': 'nq-empty' }, '暂无检测数据，点击右上角「检测此订阅」开始首轮 8 档纯净度分析。')
+				];
+			}
+			this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, emptyChildren));
 			return;
 		}
 
@@ -606,7 +744,16 @@ return view.extend({
 			});
 		}
 
-		this.bodyEl.appendChild(E('div', { 'class': 'nq-two-col' }, [aiBox, regBox]));
+		if (aiKeys.length > 0 || regKeys.length > 0) {
+			this.bodyEl.appendChild(E('div', { 'class': 'nq-two-col' }, [aiBox, regBox]));
+		} else {
+			this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, [
+				E('div', { 'class': 'nq-panel-title', 'style': 'margin-bottom:0;' }, [
+					E('span', {}, '订阅「' + (cur.profile || this.state.activeProfile) + '」概览'),
+					E('small', {}, '检测时间：' + (cur.updated_at || '-') + ' · 该订阅节点归属「其他」地区，仅展示下方纯净度明细')
+				])
+			]));
+		}
 
 		// 3. 明细表与多条件筛选
 		var seenReg = {};
@@ -818,6 +965,7 @@ return view.extend({
 			enabled: true, cron_enabled: true, cron_hour: 4, cron_minute: 30,
 			cache_ttl_hours: 72, cache_prune_days: 7, max_cache_entries: 2000,
 			delay_penalty_ms: 1500, concurrency: 4, min_valid_percent: 50, auto_reload: true,
+			cron_all_profiles: false,
 			update_repo: 'haihaihailailo/openwrt-node-quality'
 		};
 
@@ -863,6 +1011,7 @@ return view.extend({
 					concurrency: parseInt(refs.concurrency.value, 10),
 					min_valid_percent: parseInt(refs.min_valid_percent.value, 10),
 					auto_reload: !!refs.auto_reload.checked,
+					cron_all_profiles: !!refs.cron_all_profiles.checked,
 					update_repo: String(refs.update_repo.value || '').trim()
 				};
 				saveBtn.disabled = true;
@@ -871,7 +1020,7 @@ return view.extend({
 					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
 					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
 					payload.delay_penalty_ms, payload.concurrency, payload.min_valid_percent, payload.auto_reload,
-					payload.update_repo
+					payload.cron_all_profiles, payload.update_repo
 				).then(function(res) {
 					saveBtn.disabled = false;
 					if (res && res.ok) {
@@ -899,6 +1048,7 @@ return view.extend({
 				checkField('enabled', '启用节点质量动态优选'),
 				checkField('cron_enabled', '启用每日定时检测'),
 				checkField('auto_reload', '排序变更时自动重载 OpenClash'),
+				checkField('cron_all_profiles', '每日定时检测全部订阅（非当前走隔离沙盒）'),
 				numField('cron_hour', '定时小时 (0-23)', 0, 23),
 				numField('cron_minute', '定时分钟 (0-59)', 0, 59),
 				numField('concurrency', '并发探测路数 (1-8)', 1, 8),

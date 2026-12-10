@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_BASE_DIR: &str = "/etc/openclash/node-quality";
+pub const DEFAULT_OC_CONFIG_DIR: &str = "/etc/openclash/config";
 pub const DEFAULT_LOG_FILE: &str = "/tmp/node-quality.log";
 pub const DEFAULT_LOCK_DIR: &str = "/tmp/node-quality.lock";
 pub const DEFAULT_STATE_FILE: &str = "/tmp/node-quality-state.json";
@@ -25,6 +26,7 @@ pub struct AppConfig {
     pub concurrency: usize,
     pub min_valid_percent: u8,
     pub auto_reload: bool,
+    pub cron_all_profiles: bool,
     pub max_log_bytes: u64,
     pub update_repo: String,
 }
@@ -43,6 +45,7 @@ impl Default for AppConfig {
             concurrency: 4,
             min_valid_percent: 50,
             auto_reload: true,
+            cron_all_profiles: false,
             max_log_bytes: 1024 * 1024, // 1 MiB
             update_repo: crate::updater::DEFAULT_UPDATE_REPO.to_string(),
         }
@@ -97,6 +100,7 @@ pub struct Paths {
     pub log_file: PathBuf,
     pub lock_dir: PathBuf,
     pub state_file: PathBuf,
+    pub oc_config_dir: PathBuf,
 }
 
 impl Paths {
@@ -113,12 +117,20 @@ impl Paths {
         let state_file = std::env::var_os("NODE_QUALITY_STATE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_FILE));
+        let oc_config_dir = std::env::var_os("NODE_QUALITY_OC_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_OC_CONFIG_DIR));
         Self {
             base_dir,
             log_file,
             lock_dir,
             state_file,
+            oc_config_dir,
         }
+    }
+
+    pub fn openclash_config_dir(&self) -> &Path {
+        &self.oc_config_dir
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -276,6 +288,7 @@ mod tests {
             log_file: tmp.join("t.log"),
             lock_dir: tmp.join("t.lock"),
             state_file: tmp.join("state.json"),
+            oc_config_dir: tmp.join("oc_cfg"),
         };
         fs::create_dir_all(&tmp).unwrap();
         fs::write(paths.config_file(), b"{bad json").unwrap();
