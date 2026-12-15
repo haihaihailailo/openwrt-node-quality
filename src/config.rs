@@ -12,6 +12,42 @@ pub const DEFAULT_STATE_FILE: &str = "/tmp/node-quality-state.json";
 pub const PROBE_SLOTS: usize = 4;
 pub const PROBE_BASE_PORT: u16 = 17896; // 17896, 17897, 17898, 17899
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionStrategy {
+    /// 普通地区自动组保持原生低延迟 url-test，仅 AI 自动组按纯净度锁定
+    LatencyFirst,
+    /// 普通地区自动组按纯净度分层，但对相对同区最快明显高延迟的节点自动降档兜底
+    Balanced,
+    /// 普通地区自动组与 AI 自动组均严格按 8 档纯净度分层（v1.2.x 旧行为）
+    PurityFirst,
+}
+
+impl Default for RegionStrategy {
+    fn default() -> Self {
+        Self::LatencyFirst
+    }
+}
+
+impl RegionStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LatencyFirst => "latency_first",
+            Self::Balanced => "balanced",
+            Self::PurityFirst => "purity_first",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "latency_first" => Some(Self::LatencyFirst),
+            "balanced" => Some(Self::Balanced),
+            "purity_first" => Some(Self::PurityFirst),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -23,6 +59,9 @@ pub struct AppConfig {
     pub cache_prune_days: u32,
     pub max_cache_entries: usize,
     pub delay_penalty_ms: u32,
+    pub region_strategy: RegionStrategy,
+    pub region_delay_gap_ms: u32,
+    pub region_delay_ratio_pct: u32,
     pub concurrency: usize,
     pub min_valid_percent: u8,
     pub auto_reload: bool,
@@ -42,6 +81,9 @@ impl Default for AppConfig {
             cache_prune_days: 7,
             max_cache_entries: 2000,
             delay_penalty_ms: 1500,
+            region_strategy: RegionStrategy::LatencyFirst,
+            region_delay_gap_ms: 50,
+            region_delay_ratio_pct: 180,
             concurrency: 4,
             min_valid_percent: 50,
             auto_reload: true,
@@ -71,6 +113,12 @@ impl AppConfig {
         }
         if !(200..=10000).contains(&self.delay_penalty_ms) {
             return Err("delay_penalty_ms 必须在 200-10000 之间".into());
+        }
+        if !(20..=1000).contains(&self.region_delay_gap_ms) {
+            return Err("region_delay_gap_ms 必须在 20-1000 之间".into());
+        }
+        if !(110..=500).contains(&self.region_delay_ratio_pct) {
+            return Err("region_delay_ratio_pct 必须在 110-500 之间".into());
         }
         if !(1..=8).contains(&self.concurrency) {
             return Err("concurrency 必须在 1-8 之间".into());
@@ -263,6 +311,21 @@ mod tests {
         assert_eq!(cfg.cron_hour, 4);
         assert_eq!(cfg.cron_minute, 30);
         assert_eq!(cfg.cache_ttl_hours, 72);
+        assert_eq!(cfg.region_strategy, RegionStrategy::LatencyFirst);
+        assert_eq!(cfg.region_delay_gap_ms, 50);
+        assert_eq!(cfg.region_delay_ratio_pct, 180);
+    }
+
+    #[test]
+    fn legacy_config_without_region_strategy_deserializes_with_defaults() {
+        let legacy = r#"{"enabled":true,"cron_hour":5,"delay_penalty_ms":1200}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.cron_hour, 5);
+        assert_eq!(cfg.delay_penalty_ms, 1200);
+        assert_eq!(cfg.region_strategy, RegionStrategy::LatencyFirst);
+        assert_eq!(cfg.region_delay_gap_ms, 50);
+        assert_eq!(cfg.region_delay_ratio_pct, 180);
     }
 
     #[test]
@@ -277,6 +340,14 @@ mod tests {
 
         cfg = AppConfig::default();
         cfg.delay_penalty_ms = 50;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.region_delay_gap_ms = 5;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.region_delay_ratio_pct = 100;
         assert!(cfg.validate().is_err());
     }
 

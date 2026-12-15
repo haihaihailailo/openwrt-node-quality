@@ -1,5 +1,6 @@
 use crate::config::{
-    atomic_write, load_config, save_config, AppConfig, Paths, PROBE_BASE_PORT, PROBE_SLOTS,
+    atomic_write, load_config, save_config, AppConfig, Paths, RegionStrategy, PROBE_BASE_PORT,
+    PROBE_SLOTS,
 };
 use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open};
 use crate::model::OrderDocument;
@@ -73,6 +74,9 @@ pub fn handle_rpc_list() {
             "cache_prune_days": 7,
             "max_cache_entries": 2000,
             "delay_penalty_ms": 1500,
+            "region_strategy": "latency_first",
+            "region_delay_gap_ms": 50,
+            "region_delay_ratio_pct": 180,
             "concurrency": 4,
             "min_valid_percent": 50,
             "auto_reload": true,
@@ -128,7 +132,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         .unwrap_or(0);
     let log_bytes = fs::metadata(&paths.log_file).map(|m| m.len()).unwrap_or(0);
     let cfg_ok = load_config(paths);
-    let (enabled, cron_text, cfg_err) = match cfg_ok {
+    let (enabled, cron_text, region_strategy, cfg_err) = match cfg_ok {
         Ok(c) => (
             c.enabled,
             if c.cron_enabled {
@@ -136,9 +140,10 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
             } else {
                 "已关闭".into()
             },
+            c.region_strategy.as_str().to_string(),
             String::new(),
         ),
-        Err(e) => (false, "-".into(), e),
+        Err(e) => (false, "-".into(), RegionStrategy::default().as_str().to_string(), e),
     };
 
     let available_count = discover_available_profiles(paths, &active_profile).len();
@@ -148,6 +153,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         "version": VERSION,
         "enabled": enabled,
         "cron": cron_text,
+        "region_strategy": region_strategy,
         "config_error": cfg_err,
         "active_profile": active_profile,
         "available_profiles_count": available_count,
@@ -199,6 +205,7 @@ fn rpc_orders(paths: &Paths) -> JsonValue {
                 json!({
                     "profile": doc.profile,
                     "updated_at": doc.updated_at,
+                    "region_strategy": doc.region_strategy,
                     "stats": doc.stats,
                     "ai": doc.ai,
                     "regions": doc.regions,
@@ -388,6 +395,23 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
     if let Some(v) = args.get("delay_penalty_ms").and_then(JsonValue::as_u64) {
         cfg.delay_penalty_ms = v.min(u32::MAX as u64) as u32;
     }
+    if let Some(v) = args.get("region_strategy").and_then(JsonValue::as_str) {
+        match RegionStrategy::parse(v) {
+            Some(s) => cfg.region_strategy = s,
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": format!("无效的普通地区组策略: {v}（可选 latency_first / balanced / purity_first）")
+                });
+            }
+        }
+    }
+    if let Some(v) = args.get("region_delay_gap_ms").and_then(JsonValue::as_u64) {
+        cfg.region_delay_gap_ms = v.min(u32::MAX as u64) as u32;
+    }
+    if let Some(v) = args.get("region_delay_ratio_pct").and_then(JsonValue::as_u64) {
+        cfg.region_delay_ratio_pct = v.min(u32::MAX as u64) as u32;
+    }
     if let Some(v) = args.get("concurrency").and_then(JsonValue::as_u64) {
         cfg.concurrency = v as usize;
     }
@@ -493,12 +517,29 @@ mod tests {
         let bad = rpc_set_config(&paths, &json!({"cron_hour": 99}));
         assert_eq!(bad["ok"], json!(false));
 
-        let good = rpc_set_config(&paths, &json!({"cron_hour": 3, "cron_minute": 45, "concurrency": 4, "cron_all_profiles": true}));
+        let bad_strat = rpc_set_config(&paths, &json!({"region_strategy": "turbo"}));
+        assert_eq!(bad_strat["ok"], json!(false));
+
+        let bad_ratio = rpc_set_config(&paths, &json!({"region_delay_ratio_pct": 100}));
+        assert_eq!(bad_ratio["ok"], json!(false));
+
+        let good = rpc_set_config(&paths, &json!({
+            "cron_hour": 3,
+            "cron_minute": 45,
+            "concurrency": 4,
+            "cron_all_profiles": true,
+            "region_strategy": "balanced",
+            "region_delay_gap_ms": 60,
+            "region_delay_ratio_pct": 200
+        }));
         assert_eq!(good["ok"], json!(true));
         let loaded = rpc_get_config(&paths);
         assert_eq!(loaded["config"]["cron_hour"], json!(3));
         assert_eq!(loaded["config"]["cron_minute"], json!(45));
         assert_eq!(loaded["config"]["cron_all_profiles"], json!(true));
+        assert_eq!(loaded["config"]["region_strategy"], json!("balanced"));
+        assert_eq!(loaded["config"]["region_delay_gap_ms"], json!(60));
+        assert_eq!(loaded["config"]["region_delay_ratio_pct"], json!(200));
 
         let bad_trig = rpc_trigger(&paths, &json!({"profile": "../bad"}));
         assert_eq!(bad_trig["ok"], json!(false));

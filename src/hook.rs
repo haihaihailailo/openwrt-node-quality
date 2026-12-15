@@ -1,4 +1,4 @@
-use crate::config::{atomic_write, load_config, Paths, PROBE_BASE_PORT, PROBE_SLOTS};
+use crate::config::{atomic_write, load_config, Paths, RegionStrategy, PROBE_BASE_PORT, PROBE_SLOTS};
 use crate::model::{OrderDocument, AI_GROUPS, REGION_AUTO_GROUPS};
 use serde_yaml::{Mapping, Value};
 use std::collections::HashSet;
@@ -87,10 +87,63 @@ pub fn load_order(paths: &Paths, profile_name: &str) -> Option<OrderDocument> {
     serde_json::from_str::<OrderDocument>(&raw).ok()
 }
 
+fn group_refs_hidden_quality_tier(gm: &Mapping) -> bool {
+    gm.get(s_key("proxies"))
+        .and_then(Value::as_sequence)
+        .is_some_and(|seq| {
+            seq.iter()
+                .filter_map(Value::as_str)
+                .any(|nm| nm.contains("-质量-"))
+        })
+}
+
+fn restore_flat_url_test_if_tiered(
+    gm: &mut Mapping,
+    order: Option<&OrderDocument>,
+    gname: &str,
+    node_set: &HashSet<String>,
+) {
+    if !group_refs_hidden_quality_tier(gm) {
+        return;
+    }
+    let mut flat: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(tiers_raw) = order.and_then(|o| o.regions.get(gname)) {
+        for td in tiers_raw {
+            for n in &td.nodes {
+                if node_set.contains(n) && seen.insert(n.clone()) {
+                    flat.push(Value::String(n.clone()));
+                }
+            }
+        }
+    }
+    if flat.is_empty() {
+        if let Some(seq) = gm.get(s_key("proxies")).and_then(Value::as_sequence) {
+            for item in seq {
+                if let Some(s) = item.as_str() {
+                    if !s.contains("-质量-") && node_set.contains(s) && seen.insert(s.to_string()) {
+                        flat.push(Value::String(s.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    gm.insert(s_key("type"), Value::String("url-test".into()));
+    gm.insert(s_key("tolerance"), Value::Number(80.into()));
+    gm.insert(s_key("lazy"), Value::Bool(true));
+    gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
+    if !flat.is_empty() {
+        gm.insert(s_key("proxies"), Value::Sequence(flat));
+    } else {
+        gm.remove(s_key("proxies"));
+    }
+}
+
 pub fn apply_quality_value(
     root: &mut Value,
     order: Option<&OrderDocument>,
     enabled: bool,
+    region_strategy: RegionStrategy,
 ) -> Result<bool, String> {
     let root_map = root
         .as_mapping_mut()
@@ -192,6 +245,11 @@ pub fn apply_quality_value(
                     }
                 }
             } else if REGION_AUTO_GROUPS.contains(&gname.as_str()) {
+                if region_strategy == RegionStrategy::LatencyFirst {
+                    restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                    continue;
+                }
+                let mut applied_tiered = false;
                 if let Some(tiers_raw) = order.and_then(|o| o.regions.get(&gname)) {
                     let mut active_tiers: Vec<(String, Vec<String>)> = Vec::new();
                     for td in tiers_raw {
@@ -265,7 +323,20 @@ pub fn apply_quality_value(
                         gm.insert(s_key("lazy"), Value::Bool(true));
                         gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
                         gm.insert(s_key("proxies"), Value::Sequence(chain));
+                        applied_tiered = true;
                     }
+                }
+                if !applied_tiered {
+                    restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                }
+            }
+        }
+    } else {
+        for g in &mut groups {
+            if let Some(gm) = g.as_mapping_mut() {
+                let gname = str_val(gm, "name").unwrap_or("").to_string();
+                if REGION_AUTO_GROUPS.contains(&gname.as_str()) {
+                    restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
                 }
             }
         }
@@ -367,7 +438,7 @@ pub fn run_hook(
     let mut val: Value =
         serde_yaml::from_str(&raw).map_err(|e| format!("解析 YAML 失败: {e}"))?;
 
-    if apply_quality_value(&mut val, order.as_ref(), cfg.enabled)? {
+    if apply_quality_value(&mut val, order.as_ref(), cfg.enabled, cfg.region_strategy)? {
         let dumped = serde_yaml::to_string(&val).map_err(|e| format!("写出 YAML 失败: {e}"))?;
         let safe_yaml = quote_yaml11_ambiguous_scalars(&dumped);
         atomic_write(config_file, safe_yaml.as_bytes())?;
@@ -415,25 +486,106 @@ proxy-groups:
         let order = OrderDocument {
             profile: "test".into(),
             updated_at: "2026-12-08 00:00:00".into(),
+            region_strategy: "purity_first".into(),
             stats: OrderStats { total: 4, valid_quality: 4, elapsed_ms: 10, cache_hits: 0, queried: 4, api_fail: 0 },
-            fingerprint: OrderFingerprint { regions: BTreeMap::new(), ai: BTreeMap::from([("美国-AI-自动".into(), AiFp { first: Some("US-Biz-1".into()), tiers: vec![] })]) },
+            fingerprint: OrderFingerprint {
+                region_strategy: "purity_first".into(),
+                regions: BTreeMap::new(),
+                ai: BTreeMap::from([("美国-AI-自动".into(), AiFp { first: Some("US-Biz-1".into()), tiers: vec![] })]),
+            },
             ai,
             regions,
             summary: vec![],
         };
 
         let mut v1: Value = serde_yaml::from_str(yaml_src).unwrap();
-        apply_quality_value(&mut v1, Some(&order), true).unwrap();
+        apply_quality_value(&mut v1, Some(&order), true, RegionStrategy::PurityFirst).unwrap();
         let dump1 = serde_yaml::to_string(&v1).unwrap();
 
         let mut v2: Value = serde_yaml::from_str(&dump1).unwrap();
-        apply_quality_value(&mut v2, Some(&order), true).unwrap();
+        apply_quality_value(&mut v2, Some(&order), true, RegionStrategy::PurityFirst).unwrap();
         let dump2 = serde_yaml::to_string(&v2).unwrap();
 
         assert_eq!(dump1, dump2, "hook must be idempotent across double application");
         assert!(dump1.contains("新加坡-质量-T4c"));
         assert!(dump1.contains("node-quality-probe-4"));
         assert!(dump1.contains("质量检测-4"));
+
+        // 原地从 purity_first 切换到 latency_first：自动清除旧子组并还原为扁平 url-test，无悬空引用且双遍幂等
+        let mut v3: Value = serde_yaml::from_str(&dump2).unwrap();
+        apply_quality_value(&mut v3, Some(&order), true, RegionStrategy::LatencyFirst).unwrap();
+        let dump3 = serde_yaml::to_string(&v3).unwrap();
+        assert!(!dump3.contains("新加坡-质量-T4c"));
+        assert!(dump3.contains("type: url-test"));
+        assert!(dump3.contains("SG-DC-1"));
+        assert!(dump3.contains("US-Biz-1"));
+
+        let mut v4: Value = serde_yaml::from_str(&dump3).unwrap();
+        apply_quality_value(&mut v4, Some(&order), true, RegionStrategy::LatencyFirst).unwrap();
+        let dump4 = serde_yaml::to_string(&v4).unwrap();
+        assert_eq!(dump3, dump4, "in-place downgrade to latency_first must be idempotent");
+    }
+
+    #[test]
+    fn latency_first_keeps_clean_region_url_test_untouched_and_locks_ai_fallback() {
+        let yaml_src = r#"
+proxies:
+  - { name: "SG-Home", type: ss, server: a.example, port: 443 }
+  - { name: "SG-DC-1", type: ss, server: b.example, port: 443 }
+  - { name: "SG-DC-2", type: ss, server: c.example, port: 443 }
+proxy-groups:
+  - name: "新加坡-自动"
+    type: url-test
+    tolerance: 80
+    include-all: true
+    filter: "SG"
+  - name: "新加坡-AI-自动"
+    type: url-test
+    tolerance: 100
+    include-all: true
+    filter: "SG"
+"#;
+        let order = OrderDocument {
+            profile: "test".into(),
+            updated_at: "2026-12-15 00:00:00".into(),
+            region_strategy: "latency_first".into(),
+            stats: OrderStats { total: 3, valid_quality: 3, elapsed_ms: 10, cache_hits: 0, queried: 3, api_fail: 0 },
+            fingerprint: OrderFingerprint {
+                region_strategy: "latency_first".into(),
+                regions: BTreeMap::new(),
+                ai: BTreeMap::new(),
+            },
+            ai: BTreeMap::from([("新加坡-AI-自动".into(), vec!["SG-Home".into(), "SG-DC-1".into()])]),
+            regions: BTreeMap::from([(
+                "新加坡-自动".into(),
+                vec![
+                    TierGroup { tier: "T1".into(), rank: 1, nodes: vec!["SG-Home".into()] },
+                    TierGroup { tier: "T4c".into(), rank: 6, nodes: vec!["SG-DC-1".into(), "SG-DC-2".into()] },
+                ],
+            )]),
+            summary: vec![],
+        };
+
+        let mut val: Value = serde_yaml::from_str(yaml_src).unwrap();
+        apply_quality_value(&mut val, Some(&order), true, RegionStrategy::LatencyFirst).unwrap();
+        let groups = val.get("proxy-groups").and_then(Value::as_sequence).unwrap();
+        let sg_auto = groups
+            .iter()
+            .find(|g| g.get("name").and_then(Value::as_str) == Some("新加坡-自动"))
+            .unwrap();
+        assert_eq!(sg_auto.get("type").and_then(Value::as_str), Some("url-test"));
+        assert_eq!(sg_auto.get("include-all").and_then(Value::as_bool), Some(true));
+        assert_eq!(sg_auto.get("filter").and_then(Value::as_str), Some("SG"));
+
+        let sg_ai = groups
+            .iter()
+            .find(|g| g.get("name").and_then(Value::as_str) == Some("新加坡-AI-自动"))
+            .unwrap();
+        assert_eq!(sg_ai.get("type").and_then(Value::as_str), Some("fallback"));
+        assert_eq!(
+            sg_ai.get("proxies").and_then(Value::as_sequence).unwrap()[0].as_str(),
+            Some("SG-Home")
+        );
     }
 
     #[test]

@@ -470,6 +470,12 @@
 	font-size: 13px;
 }
 
+.nq-input:disabled, .nq-select:disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+	background: var(--nq-card-alt);
+}
+
 .nq-table-box {
 	overflow: auto;
 	max-height: 540px;

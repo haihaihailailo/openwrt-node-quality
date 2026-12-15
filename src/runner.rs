@@ -6,6 +6,7 @@ use crate::hook::load_order;
 use crate::mihomo::{active_profile_from_uci, MihomoClient, ProbeSlot};
 use crate::model::{
     build_order_document, DiscoveredNode, IpQuality, OrderDocument, ProbeResult, RunState,
+    ScoringPolicy,
 };
 use crate::quality::{build_proxied_agent, probe_exit_ip, query_ip_quality_multi_source};
 use crate::sandbox::{
@@ -407,8 +408,13 @@ fn run_with_client(
     let profile = &client.profile_name;
 
     log(&format!(
-        "START: profile={} mode={} no_reload={} force_refresh={} concurrency={}",
-        profile, mode, opts.no_reload, opts.force_refresh, cfg.concurrency
+        "START: profile={} mode={} region_strategy={} no_reload={} force_refresh={} concurrency={}",
+        profile,
+        mode,
+        cfg.region_strategy.as_str(),
+        opts.no_reload,
+        opts.force_refresh,
+        cfg.concurrency
     ));
 
     let existing_groups: Option<&serde_json::Map<String, JsonValue>> =
@@ -703,6 +709,12 @@ fn run_with_client(
 
     let prev_order: Option<OrderDocument> = load_order(paths, profile);
     let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let policy = ScoringPolicy {
+        delay_penalty_ms: cfg.delay_penalty_ms,
+        region_strategy: cfg.region_strategy,
+        region_delay_gap_ms: cfg.region_delay_gap_ms,
+        region_delay_ratio_pct: cfg.region_delay_ratio_pct,
+    };
     let new_order = build_order_document(
         profile,
         format_timestamp_local(),
@@ -710,7 +722,7 @@ fn run_with_client(
         &probes,
         &cache,
         prev_order.as_ref(),
-        cfg.delay_penalty_ms,
+        policy,
         elapsed_ms,
         cache_hits,
         queried,

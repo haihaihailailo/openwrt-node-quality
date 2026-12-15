@@ -1,5 +1,25 @@
+use crate::config::RegionStrategy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScoringPolicy {
+    pub delay_penalty_ms: u32,
+    pub region_strategy: RegionStrategy,
+    pub region_delay_gap_ms: u32,
+    pub region_delay_ratio_pct: u32,
+}
+
+impl Default for ScoringPolicy {
+    fn default() -> Self {
+        Self {
+            delay_penalty_ms: 1500,
+            region_strategy: RegionStrategy::LatencyFirst,
+            region_delay_gap_ms: 50,
+            region_delay_ratio_pct: 180,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RegionSpec {
@@ -154,6 +174,8 @@ pub struct AiFp {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrderFingerprint {
+    #[serde(default)]
+    pub region_strategy: String,
     pub regions: BTreeMap<String, Vec<TierFp>>,
     pub ai: BTreeMap<String, AiFp>,
 }
@@ -176,6 +198,8 @@ pub struct OrderStats {
 pub struct OrderDocument {
     pub profile: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub region_strategy: String,
     pub stats: OrderStats,
     pub fingerprint: OrderFingerprint,
     pub ai: BTreeMap<String, Vec<String>>,
@@ -350,6 +374,7 @@ pub fn score_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_order_document(
     profile: &str,
     updated_at: String,
@@ -357,7 +382,7 @@ pub fn build_order_document(
     probes: &HashMap<String, ProbeResult>,
     cache: &HashMap<String, IpQuality>,
     prev_order: Option<&OrderDocument>,
-    delay_penalty_ms: u32,
+    policy: ScoringPolicy,
     elapsed_ms: u64,
     cache_hits: usize,
     queried: usize,
@@ -400,9 +425,45 @@ pub fn build_order_document(
                     name: n.name.clone(),
                     ..Default::default()
                 });
-                score_node(&p, p.delay, cache, delay_penalty_ms)
+                score_node(&p, p.delay, cache, policy.delay_penalty_ms)
             })
             .collect();
+
+        // 均衡模式：普通地区组内若高纯净度节点相对同区最快明显劣化，则降档兜底避免锁死慢节点
+        if policy.region_strategy == RegionStrategy::Balanced {
+            if let Some((best_delay, fastest_rank)) = scored
+                .iter()
+                .filter_map(|s| {
+                    if s.rank < 8 {
+                        s.delay.map(|d| (d, s.rank))
+                    } else {
+                        None
+                    }
+                })
+                .min()
+            {
+                let demoted_rank = if fastest_rank >= 6 {
+                    fastest_rank.min(7)
+                } else {
+                    (fastest_rank + 1).min(6)
+                };
+                for s in &mut scored {
+                    if s.rank < demoted_rank {
+                        if let Some(d) = s.delay {
+                            let exceeds_gap =
+                                d > best_delay.saturating_add(policy.region_delay_gap_ms);
+                            let exceeds_ratio = u64::from(d) * 100
+                                > u64::from(best_delay) * u64::from(policy.region_delay_ratio_pct);
+                            if exceeds_gap && exceeds_ratio {
+                                s.rank = demoted_rank;
+                                s.tier = tier_name(demoted_rank).to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         scored.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
@@ -425,23 +486,25 @@ pub fn build_order_document(
             });
         }
 
-        let fp_tiers: Vec<TierFp> = tiers
-            .iter()
-            .map(|t| {
-                let mut sorted_nodes = t.nodes.clone();
-                sorted_nodes.sort();
-                TierFp {
-                    tier: t.tier.clone(),
-                    nodes: sorted_nodes,
-                }
-            })
-            .collect();
+        if policy.region_strategy != RegionStrategy::LatencyFirst {
+            let fp_tiers: Vec<TierFp> = tiers
+                .iter()
+                .map(|t| {
+                    let mut sorted_nodes = t.nodes.clone();
+                    sorted_nodes.sort();
+                    TierFp {
+                        tier: t.tier.clone(),
+                        nodes: sorted_nodes,
+                    }
+                })
+                .collect();
+            regions_fp.insert(auto_group.clone(), fp_tiers);
+        }
 
-        regions_out.insert(auto_group.clone(), tiers);
-        regions_fp.insert(auto_group, fp_tiers);
+        regions_out.insert(auto_group, tiers);
     }
 
-    // 2. 3 个 AI 固定顺位组：OpenAI 延迟 + 8 档排序 + 最高档粘性第 1 顺位
+    // 2. 3 个 AI 固定顺位组：OpenAI 延迟 + 8 档排序 + 最高档粘性第 1 顺位（不受普通地区组策略削弱）
     let mut ai_grouped: BTreeMap<String, Vec<&DiscoveredNode>> = BTreeMap::new();
     for n in nodes {
         if let Some(ai_g) = &n.ai_group {
@@ -467,7 +530,7 @@ pub fn build_order_document(
                     ..Default::default()
                 });
                 let d = if has_ai { p.ai_delay } else { p.delay };
-                score_node(&p, d, cache, delay_penalty_ms)
+                score_node(&p, d, cache, policy.delay_penalty_ms)
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -529,7 +592,7 @@ pub fn build_order_document(
             name: n.name.clone(),
             ..Default::default()
         });
-        let s = score_node(&p, p.delay, cache, delay_penalty_ms);
+        let s = score_node(&p, p.delay, cache, policy.delay_penalty_ms);
         summary.push(SummaryRow {
             region: n.region.clone(),
             name: s.name,
@@ -553,9 +616,11 @@ pub fn build_order_document(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    let strategy_str = policy.region_strategy.as_str().to_string();
     OrderDocument {
         profile: profile.to_string(),
         updated_at,
+        region_strategy: strategy_str.clone(),
         stats: OrderStats {
             total: uniq_names.len(),
             valid_quality: valid_names.len(),
@@ -565,6 +630,7 @@ pub fn build_order_document(
             api_fail,
         },
         fingerprint: OrderFingerprint {
+            region_strategy: strategy_str,
             regions: regions_fp,
             ai: ai_fp,
         },
@@ -654,24 +720,183 @@ mod tests {
             },
         ];
 
+        let policy = ScoringPolicy {
+            delay_penalty_ms: 1500,
+            region_strategy: RegionStrategy::PurityFirst,
+            ..ScoringPolicy::default()
+        };
+
         let mut p1 = HashMap::new();
         p1.insert("US-1".into(), ProbeResult { name: "US-1".into(), ip: Some("2.2.2.1".into()), delay: Some(190), ai_delay: Some(210), ..Default::default() });
         p1.insert("US-2".into(), ProbeResult { name: "US-2".into(), ip: Some("2.2.2.2".into()), delay: Some(195), ai_delay: Some(230), ..Default::default() });
-        let doc1 = build_order_document("test", "t1".into(), &nodes, &p1, &cache, None, 1500, 10, 0, 2, 0);
+        let doc1 = build_order_document("test", "t1".into(), &nodes, &p1, &cache, None, policy, 10, 0, 2, 0);
         assert_eq!(doc1.ai["美国-AI-自动"][0], "US-1");
 
         // 同档 US-2 延迟略微反超 US-1：粘性保持 US-1 在第 1 位，指纹不变（零重启）
         let mut p2 = HashMap::new();
         p2.insert("US-1".into(), ProbeResult { name: "US-1".into(), ip: Some("2.2.2.1".into()), delay: Some(195), ai_delay: Some(235), ..Default::default() });
         p2.insert("US-2".into(), ProbeResult { name: "US-2".into(), ip: Some("2.2.2.2".into()), delay: Some(188), ai_delay: Some(205), ..Default::default() });
-        let doc2 = build_order_document("test", "t2".into(), &nodes, &p2, &cache, Some(&doc1), 1500, 10, 2, 0, 0);
+        let doc2 = build_order_document("test", "t2".into(), &nodes, &p2, &cache, Some(&doc1), policy, 10, 2, 0, 0);
         assert_eq!(doc2.ai["美国-AI-自动"][0], "US-1");
         assert_eq!(doc1.fingerprint, doc2.fingerprint);
 
         // 若 US-1 换成了 Abuser 脏 IP，立刻切到 US-2 且指纹变化
         cache.insert("2.2.2.1".into(), mk_q("2.2.2.1", "hosting", false, false, false, true));
-        let doc3 = build_order_document("test", "t3".into(), &nodes, &p2, &cache, Some(&doc2), 1500, 10, 0, 1, 0);
+        let doc3 = build_order_document("test", "t3".into(), &nodes, &p2, &cache, Some(&doc2), policy, 10, 0, 1, 0);
         assert_eq!(doc3.ai["美国-AI-自动"][0], "US-2");
         assert_ne!(doc2.fingerprint, doc3.fingerprint);
+    }
+
+    #[test]
+    fn balanced_demotes_slow_residential_in_region_group_without_weakening_ai_group() {
+        let mut cache = HashMap::new();
+        cache.insert("3.3.3.1".into(), mk_q("3.3.3.1", "residential", false, false, false, false));
+        cache.insert("3.3.3.2".into(), mk_q("3.3.3.2", "hosting", false, false, false, true));
+        cache.insert("3.3.3.3".into(), mk_q("3.3.3.3", "hosting", false, false, false, true));
+
+        let nodes = vec![
+            DiscoveredNode {
+                region: "新加坡".into(),
+                manual_group: "新加坡节点".into(),
+                auto_group: "新加坡-自动".into(),
+                ai_group: Some("新加坡-AI-自动".into()),
+                name: "SG-Home-Slow".into(),
+            },
+            DiscoveredNode {
+                region: "新加坡".into(),
+                manual_group: "新加坡节点".into(),
+                auto_group: "新加坡-自动".into(),
+                ai_group: Some("新加坡-AI-自动".into()),
+                name: "SG-DC-1".into(),
+            },
+            DiscoveredNode {
+                region: "新加坡".into(),
+                manual_group: "新加坡节点".into(),
+                auto_group: "新加坡-自动".into(),
+                ai_group: Some("新加坡-AI-自动".into()),
+                name: "SG-DC-2".into(),
+            },
+        ];
+
+        let mut probes = HashMap::new();
+        probes.insert("SG-Home-Slow".into(), ProbeResult { name: "SG-Home-Slow".into(), ip: Some("3.3.3.1".into()), delay: Some(180), ai_delay: Some(260), ..Default::default() });
+        probes.insert("SG-DC-1".into(), ProbeResult { name: "SG-DC-1".into(), ip: Some("3.3.3.2".into()), delay: Some(49), ai_delay: Some(210), ..Default::default() });
+        probes.insert("SG-DC-2".into(), ProbeResult { name: "SG-DC-2".into(), ip: Some("3.3.3.3".into()), delay: Some(53), ai_delay: Some(220), ..Default::default() });
+
+        // 1. Balanced：新加坡-自动中慢家宽降入 T4c 单池（不锁定慢家宽），AI 组仍死守 T1 家宽，明细表保留真实 T1
+        let doc_bal = build_order_document(
+            "test",
+            "t1".into(),
+            &nodes,
+            &probes,
+            &cache,
+            None,
+            ScoringPolicy {
+                region_strategy: RegionStrategy::Balanced,
+                ..ScoringPolicy::default()
+            },
+            10,
+            0,
+            3,
+            0,
+        );
+        assert_eq!(doc_bal.regions["新加坡-自动"].len(), 1);
+        assert_eq!(doc_bal.regions["新加坡-自动"][0].tier, "T4c");
+        assert_eq!(doc_bal.ai["新加坡-AI-自动"][0], "SG-Home-Slow");
+        assert_eq!(
+            doc_bal.summary.iter().find(|r| r.name == "SG-Home-Slow").unwrap().tier,
+            "T1"
+        );
+
+        // 2. LatencyFirst：普通地区组不进入指纹（防止普通区纯净度波动触发重启），策略切换必变指纹，AI 组仍死守 T1
+        let doc_lat = build_order_document(
+            "test",
+            "t2".into(),
+            &nodes,
+            &probes,
+            &cache,
+            Some(&doc_bal),
+            ScoringPolicy {
+                region_strategy: RegionStrategy::LatencyFirst,
+                ..ScoringPolicy::default()
+            },
+            10,
+            3,
+            0,
+            0,
+        );
+        assert!(doc_lat.fingerprint.regions.is_empty());
+        assert_eq!(doc_lat.fingerprint.region_strategy, "latency_first");
+        assert_ne!(doc_bal.fingerprint, doc_lat.fingerprint);
+        assert_eq!(doc_lat.ai["新加坡-AI-自动"][0], "SG-Home-Slow");
+
+        // 3. PurityFirst：保留旧版 T1 -> T4c 分层行为
+        let doc_pur = build_order_document(
+            "test",
+            "t3".into(),
+            &nodes,
+            &probes,
+            &cache,
+            Some(&doc_lat),
+            ScoringPolicy {
+                region_strategy: RegionStrategy::PurityFirst,
+                ..ScoringPolicy::default()
+            },
+            10,
+            3,
+            0,
+            0,
+        );
+        assert_eq!(doc_pur.regions["新加坡-自动"].len(), 2);
+        assert_eq!(doc_pur.regions["新加坡-自动"][0].tier, "T1");
+        assert_eq!(doc_pur.regions["新加坡-自动"][1].tier, "T4c");
+    }
+
+    #[test]
+    fn balanced_preserves_fast_residential_in_high_baseline_region_like_us() {
+        let mut cache = HashMap::new();
+        cache.insert("4.4.4.1".into(), mk_q("4.4.4.1", "residential", false, false, false, false));
+        cache.insert("4.4.4.2".into(), mk_q("4.4.4.2", "hosting", false, false, false, true));
+
+        let nodes = vec![
+            DiscoveredNode {
+                region: "美国".into(),
+                manual_group: "美国节点".into(),
+                auto_group: "美国-自动".into(),
+                ai_group: Some("美国-AI-自动".into()),
+                name: "US-Home".into(),
+            },
+            DiscoveredNode {
+                region: "美国".into(),
+                manual_group: "美国节点".into(),
+                auto_group: "美国-自动".into(),
+                ai_group: Some("美国-AI-自动".into()),
+                name: "US-DC".into(),
+            },
+        ];
+
+        let mut probes = HashMap::new();
+        probes.insert("US-Home".into(), ProbeResult { name: "US-Home".into(), ip: Some("4.4.4.1".into()), delay: Some(185), ai_delay: Some(210), ..Default::default() });
+        probes.insert("US-DC".into(), ProbeResult { name: "US-DC".into(), ip: Some("4.4.4.2".into()), delay: Some(155), ai_delay: Some(190), ..Default::default() });
+
+        let doc = build_order_document(
+            "test",
+            "t1".into(),
+            &nodes,
+            &probes,
+            &cache,
+            None,
+            ScoringPolicy {
+                region_strategy: RegionStrategy::Balanced,
+                ..ScoringPolicy::default()
+            },
+            10,
+            0,
+            2,
+            0,
+        );
+        assert_eq!(doc.regions["美国-自动"].len(), 2);
+        assert_eq!(doc.regions["美国-自动"][0].tier, "T1");
+        assert_eq!(doc.regions["美国-自动"][0].nodes, vec!["US-Home".to_string()]);
     }
 }

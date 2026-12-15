@@ -36,7 +36,8 @@ var callSetConfig = rpc.declare({
 	params: [
 		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
 		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
-		'delay_penalty_ms', 'concurrency', 'min_valid_percent', 'auto_reload',
+		'delay_penalty_ms', 'region_strategy', 'region_delay_gap_ms', 'region_delay_ratio_pct',
+		'concurrency', 'min_valid_percent', 'auto_reload',
 		'cron_all_profiles', 'update_repo'
 	]
 });
@@ -86,6 +87,11 @@ var STAGE_MAP = {
 	scoring: '计算 8 档排序',
 	reloading: '重载 OpenClash',
 	error: '上次执行异常'
+};
+var REGION_STRATEGY_MAP = {
+	latency_first: '低延迟优先',
+	balanced: '均衡降档',
+	purity_first: '严格纯净度'
 };
 var UPDATE_STAGE_MAP = {
 	idle: '空闲',
@@ -397,6 +403,7 @@ return view.extend({
 		var metaItems = [
 			'当前生效：' + (st.active_profile || '-'),
 			'可用订阅：' + availCount + ' 份',
+			'地区策略：' + (REGION_STRATEGY_MAP[st.region_strategy] || '低延迟优先'),
 			'内核：' + (st.clash_running ? ('运行中 (PID ' + st.clash_pid + ')') : '未运行'),
 			'并发槽：' + (st.ready_slots || 0) + ' 路',
 			'每日定时：' + (st.cron || '-'),
@@ -714,10 +721,21 @@ return view.extend({
 		var regKeys = regOrder.filter(function(k) { return cur.regions && cur.regions[k]; });
 		Object.keys(cur.regions || {}).forEach(function(k) { if (regKeys.indexOf(k) < 0) regKeys.push(k); });
 
+		var docStrategy = cur.region_strategy || 'purity_first';
+		var cfgStrategy = (this.state.config && this.state.config.region_strategy) || st.region_strategy || docStrategy;
+		var regSubTitle = docStrategy === 'latency_first'
+			? ('低延迟优先 · 仅左侧 AI 组锁定纯净度 · ' + (cur.updated_at || '-'))
+			: (docStrategy === 'balanced'
+				? ('均衡模式 · 高延迟自动降档 · ' + (cur.updated_at || '-'))
+				: ('检测时间：' + (cur.updated_at || '-')));
+		if (cfgStrategy !== docStrategy) {
+			regSubTitle += ' · 已设为' + (REGION_STRATEGY_MAP[cfgStrategy] || cfgStrategy) + '，待下次检测生效';
+		}
+
 		var regBox = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
-				E('span', {}, '地区自动分层'),
-				E('small', {}, '检测时间：' + (cur.updated_at || '-'))
+				E('span', {}, docStrategy === 'latency_first' ? '地区自动组（低延迟优先）' : '地区自动分层'),
+				E('small', {}, regSubTitle)
 			])
 		]);
 		if (regKeys.length === 0) {
@@ -725,12 +743,18 @@ return view.extend({
 		} else {
 			regKeys.forEach(function(k) {
 				var tiers = cur.regions[k] || [];
-				var mode = tiers.length >= 2 ? ('Fallback · ' + tiers.length + ' 级回退') : 'URL-Test · 同档直选';
+				var mode = docStrategy === 'latency_first'
+					? 'URL-Test · 低延迟优先'
+					: (tiers.length >= 2 ? ('Fallback · ' + tiers.length + ' 级回退') : 'URL-Test · 同档直选');
 				var chainChildren = [];
 				tiers.forEach(function(td, idx) {
-					if (idx > 0) chainChildren.push(E('span', { 'style': 'color:var(--nq-muted)' }, '→'));
+					if (idx > 0 && docStrategy !== 'latency_first') {
+						chainChildren.push(E('span', { 'style': 'color:var(--nq-muted)' }, '→'));
+					}
 					var cnt = (td.nodes || []).length;
-					var lbl = cnt === 1 ? td.nodes[0] : ((TIER_DESC[td.tier] || td.tier) + '池 (' + cnt + ')');
+					var lbl = docStrategy === 'latency_first'
+						? (cnt + ' 节点')
+						: (cnt === 1 ? td.nodes[0] : ((TIER_DESC[td.tier] || td.tier) + '池 (' + cnt + ')'));
 					chainChildren.push(E('span', { 'class': 'nq-badge nq-b-' + td.tier }, td.tier));
 					chainChildren.push(E('span', {}, lbl));
 				});
@@ -964,14 +988,20 @@ return view.extend({
 		var c = this.state.config || {
 			enabled: true, cron_enabled: true, cron_hour: 4, cron_minute: 30,
 			cache_ttl_hours: 72, cache_prune_days: 7, max_cache_entries: 2000,
-			delay_penalty_ms: 1500, concurrency: 4, min_valid_percent: 50, auto_reload: true,
+			delay_penalty_ms: 1500, region_strategy: 'latency_first',
+			region_delay_gap_ms: 50, region_delay_ratio_pct: 180,
+			concurrency: 4, min_valid_percent: 50, auto_reload: true,
 			cron_all_profiles: false,
 			update_repo: 'haihaihailailo/openwrt-node-quality'
 		};
+		var curStrategy = c.region_strategy || 'latency_first';
+		var curGap = c.region_delay_gap_ms != null ? c.region_delay_gap_ms : 50;
+		var curRatio = c.region_delay_ratio_pct != null ? c.region_delay_ratio_pct : 180;
 
 		var refs = {};
-		function numField(key, label, min, max) {
-			var inp = E('input', { 'class': 'nq-input', 'type': 'number', 'min': String(min), 'max': String(max), 'value': String(c[key]) });
+		function numField(key, label, min, max, fallbackVal) {
+			var val = c[key] != null ? c[key] : fallbackVal;
+			var inp = E('input', { 'class': 'nq-input', 'type': 'number', 'min': String(min), 'max': String(max), 'value': String(val) });
 			refs[key] = inp;
 			return E('div', { 'class': 'nq-field' }, [
 				E('label', {}, label),
@@ -995,10 +1025,35 @@ return view.extend({
 			]);
 		}
 
+		function syncBalancedFields() {
+			var isBal = refs.region_strategy && refs.region_strategy.value === 'balanced';
+			if (refs.region_delay_gap_ms) refs.region_delay_gap_ms.disabled = !isBal;
+			if (refs.region_delay_ratio_pct) refs.region_delay_ratio_pct.disabled = !isBal;
+		}
+
+		var strategySel = E('select', {
+			'class': 'nq-select',
+			'change': syncBalancedFields
+		}, [
+			E('option', { 'value': 'latency_first', 'selected': curStrategy === 'latency_first' ? 'selected' : null }, '低延迟优先（推荐，仅 AI 组锁定纯净度）'),
+			E('option', { 'value': 'balanced', 'selected': curStrategy === 'balanced' ? 'selected' : null }, '均衡（纯净度优先，同区高延迟自动降档）'),
+			E('option', { 'value': 'purity_first', 'selected': curStrategy === 'purity_first' ? 'selected' : null }, '严格纯净度优先（全地区按 8 档回退）')
+		]);
+		refs.region_strategy = strategySel;
+		var strategyField = E('div', { 'class': 'nq-field' }, [
+			E('label', {}, '普通地区自动组策略'),
+			strategySel
+		]);
+
+		var gapField = numField('region_delay_gap_ms', '均衡降档延迟差值 (ms, 20-1000)', 20, 1000, curGap);
+		var ratioField = numField('region_delay_ratio_pct', '均衡降档延迟倍率 (%, 110-500)', 110, 500, curRatio);
+		syncBalancedFields();
+
 		var msgBox = E('div');
 		var saveBtn = E('button', {
 			'class': 'nq-btn nq-btn-primary',
 			'click': function() {
+				var prevStrat = (self.state.config && self.state.config.region_strategy) || curStrategy;
 				var payload = {
 					enabled: !!refs.enabled.checked,
 					cron_enabled: !!refs.cron_enabled.checked,
@@ -1008,6 +1063,9 @@ return view.extend({
 					cache_prune_days: parseInt(refs.cache_prune_days.value, 10),
 					max_cache_entries: parseInt(refs.max_cache_entries.value, 10),
 					delay_penalty_ms: parseInt(refs.delay_penalty_ms.value, 10),
+					region_strategy: String(refs.region_strategy.value || 'latency_first'),
+					region_delay_gap_ms: parseInt(refs.region_delay_gap_ms.value, 10),
+					region_delay_ratio_pct: parseInt(refs.region_delay_ratio_pct.value, 10),
 					concurrency: parseInt(refs.concurrency.value, 10),
 					min_valid_percent: parseInt(refs.min_valid_percent.value, 10),
 					auto_reload: !!refs.auto_reload.checked,
@@ -1019,13 +1077,18 @@ return view.extend({
 				callSetConfig(
 					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
 					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
-					payload.delay_penalty_ms, payload.concurrency, payload.min_valid_percent, payload.auto_reload,
+					payload.delay_penalty_ms, payload.region_strategy, payload.region_delay_gap_ms, payload.region_delay_ratio_pct,
+					payload.concurrency, payload.min_valid_percent, payload.auto_reload,
 					payload.cron_all_profiles, payload.update_repo
 				).then(function(res) {
 					saveBtn.disabled = false;
 					if (res && res.ok) {
 						self.state.config = res.config;
-						msgBox.appendChild(E('div', { 'class': 'nq-banner nq-ok', 'style': 'margin-top:10px;margin-bottom:0;' }, '设置已保存并同步定时任务'));
+						var stratChanged = res.config && res.config.region_strategy !== prevStrat;
+						var okText = stratChanged
+							? '设置已保存并同步定时任务（地区策略变更将在下次检测或重载 OpenClash 后生效）'
+							: '设置已保存并同步定时任务';
+						msgBox.appendChild(E('div', { 'class': 'nq-banner nq-ok', 'style': 'margin-top:10px;margin-bottom:0;' }, okText));
 						callStatus().then(function(st) {
 							if (st && st.ok) { self.state.status = st; self.renderHeader(); }
 						}).catch(function() {});
@@ -1049,14 +1112,17 @@ return view.extend({
 				checkField('cron_enabled', '启用每日定时检测'),
 				checkField('auto_reload', '排序变更时自动重载 OpenClash'),
 				checkField('cron_all_profiles', '每日定时检测全部订阅（非当前走隔离沙盒）'),
-				numField('cron_hour', '定时小时 (0-23)', 0, 23),
-				numField('cron_minute', '定时分钟 (0-59)', 0, 59),
-				numField('concurrency', '并发探测路数 (1-8)', 1, 8),
-				numField('cache_ttl_hours', 'IP 缓存有效期 (小时, 1-720)', 1, 720),
-				numField('cache_prune_days', '缓存最长保留 (天, 1-30)', 1, 30),
-				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000),
-				numField('delay_penalty_ms', '高延迟降档阈值 (ms, 200-10000)', 200, 10000),
-				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100),
+				strategyField,
+				gapField,
+				ratioField,
+				numField('cron_hour', '定时小时 (0-23)', 0, 23, 4),
+				numField('cron_minute', '定时分钟 (0-59)', 0, 59, 30),
+				numField('concurrency', '并发探测路数 (1-8)', 1, 8, 4),
+				numField('cache_ttl_hours', 'IP 缓存有效期 (小时, 1-720)', 1, 720, 72),
+				numField('cache_prune_days', '缓存最长保留 (天, 1-30)', 1, 30, 7),
+				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000, 2000),
+				numField('delay_penalty_ms', '高延迟降档阈值 (ms, 200-10000)', 200, 10000, 1500),
+				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100, 50),
 				textField('update_repo', 'GitHub 更新仓库 (owner/repo)', 'haihaihailailo/openwrt-node-quality')
 			]),
 			E('div', { 'class': 'nq-actions' }, [saveBtn]),
