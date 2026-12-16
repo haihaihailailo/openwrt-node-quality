@@ -411,10 +411,11 @@ fn run_with_client(
     let profile = &client.profile_name;
 
     log(&format!(
-        "START: profile={} mode={} region_strategy={} no_reload={} force_refresh={} concurrency={}",
+        "START: profile={} mode={} region_strategy={} ai_strategy={} no_reload={} force_refresh={} concurrency={}",
         profile,
         mode,
         cfg.region_strategy.as_str(),
+        cfg.ai_strategy.as_str(),
         opts.no_reload,
         opts.force_refresh,
         cfg.concurrency
@@ -712,6 +713,7 @@ fn run_with_client(
     let policy = ScoringPolicy {
         delay_penalty_ms: cfg.delay_penalty_ms,
         region_strategy: cfg.region_strategy,
+        ai_strategy: cfg.ai_strategy,
         region_delay_gap_ms: cfg.region_delay_gap_ms,
         region_delay_ratio_pct: cfg.region_delay_ratio_pct,
         weight_purity: cfg.weight_purity,

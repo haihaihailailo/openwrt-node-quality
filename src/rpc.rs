@@ -1,6 +1,6 @@
 use crate::config::{
-    atomic_write, load_config, save_config, AppConfig, Paths, RegionStrategy, PROBE_BASE_PORT,
-    PROBE_SLOTS,
+    atomic_write, load_config, save_config, AiStrategy, AppConfig, Paths, RegionStrategy,
+    PROBE_BASE_PORT, PROBE_SLOTS,
 };
 use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open, MihomoClient};
 use crate::model::OrderDocument;
@@ -76,6 +76,7 @@ pub fn handle_rpc_list() {
             "max_cache_entries": 2000,
             "delay_penalty_ms": 1500,
             "region_strategy": "weighted_fallback",
+            "ai_strategy": "purity_balanced",
             "region_delay_gap_ms": 50,
             "region_delay_ratio_pct": 180,
             "speedtest_enabled": true,
@@ -164,7 +165,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
     let speedtest_state = read_speedtest_state(paths);
     let log_bytes = fs::metadata(&paths.log_file).map(|m| m.len()).unwrap_or(0);
     let cfg_ok = load_config(paths);
-    let (enabled, cron_text, region_strategy, speedtest_enabled, cfg_err) = match cfg_ok {
+    let (enabled, cron_text, region_strategy, ai_strategy, speedtest_enabled, cfg_err) = match cfg_ok {
         Ok(c) => (
             c.enabled,
             if c.cron_enabled {
@@ -173,6 +174,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
                 "已关闭".into()
             },
             c.region_strategy.as_str().to_string(),
+            c.ai_strategy.as_str().to_string(),
             c.speedtest_enabled,
             String::new(),
         ),
@@ -180,6 +182,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
             false,
             "-".into(),
             RegionStrategy::default().as_str().to_string(),
+            AiStrategy::default().as_str().to_string(),
             true,
             e,
         ),
@@ -193,6 +196,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         "enabled": enabled,
         "cron": cron_text,
         "region_strategy": region_strategy,
+        "ai_strategy": ai_strategy,
         "speedtest_enabled": speedtest_enabled,
         "config_error": cfg_err,
         "active_profile": active_profile,
@@ -248,6 +252,7 @@ fn rpc_orders(paths: &Paths) -> JsonValue {
                     "profile": doc.profile,
                     "updated_at": doc.updated_at,
                     "region_strategy": doc.region_strategy,
+                    "ai_strategy": doc.ai_strategy,
                     "stats": doc.stats,
                     "ai": doc.ai,
                     "regions": doc.regions,
@@ -445,6 +450,17 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
                 return json!({
                     "ok": false,
                     "error": format!("无效的普通地区组策略: {v}（可选 weighted_fallback / latency_first / balanced / purity_first）")
+                });
+            }
+        }
+    }
+    if let Some(v) = args.get("ai_strategy").and_then(JsonValue::as_str) {
+        match AiStrategy::parse(v) {
+            Some(s) => cfg.ai_strategy = s,
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": format!("无效的 AI 自动组策略: {v}（可选 purity_balanced / purity_strict / weighted）")
                 });
             }
         }
@@ -735,6 +751,9 @@ mod tests {
         let bad_strat = rpc_set_config(&paths, &json!({"region_strategy": "turbo"}));
         assert_eq!(bad_strat["ok"], json!(false));
 
+        let bad_ai = rpc_set_config(&paths, &json!({"ai_strategy": "random"}));
+        assert_eq!(bad_ai["ok"], json!(false));
+
         let bad_ratio = rpc_set_config(&paths, &json!({"region_delay_ratio_pct": 100}));
         assert_eq!(bad_ratio["ok"], json!(false));
 
@@ -754,6 +773,7 @@ mod tests {
             "concurrency": 4,
             "cron_all_profiles": true,
             "region_strategy": "weighted_fallback",
+            "ai_strategy": "weighted",
             "region_delay_gap_ms": 60,
             "region_delay_ratio_pct": 200,
             "speedtest_enabled": true,
@@ -777,6 +797,7 @@ mod tests {
         assert_eq!(loaded["config"]["cron_minute"], json!(45));
         assert_eq!(loaded["config"]["cron_all_profiles"], json!(true));
         assert_eq!(loaded["config"]["region_strategy"], json!("weighted_fallback"));
+        assert_eq!(loaded["config"]["ai_strategy"], json!("weighted"));
         assert_eq!(loaded["config"]["region_delay_gap_ms"], json!(60));
         assert_eq!(loaded["config"]["region_delay_ratio_pct"], json!(200));
         assert_eq!(loaded["config"]["speedtest_top_k"], json!(4));

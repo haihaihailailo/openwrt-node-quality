@@ -1,4 +1,4 @@
-use crate::config::RegionStrategy;
+use crate::config::{AiStrategy, RegionStrategy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct ScoringPolicy {
     pub delay_penalty_ms: u32,
     pub region_strategy: RegionStrategy,
+    pub ai_strategy: AiStrategy,
     pub region_delay_gap_ms: u32,
     pub region_delay_ratio_pct: u32,
     pub speedtest_enabled: bool,
@@ -22,6 +23,7 @@ impl Default for ScoringPolicy {
         Self {
             delay_penalty_ms: 1500,
             region_strategy: RegionStrategy::WeightedFallback,
+            ai_strategy: AiStrategy::PurityBalanced,
             region_delay_gap_ms: 50,
             region_delay_ratio_pct: 180,
             speedtest_enabled: true,
@@ -211,6 +213,8 @@ pub struct OrderFingerprint {
     #[serde(default)]
     pub region_strategy: String,
     #[serde(default)]
+    pub ai_strategy: String,
+    #[serde(default)]
     pub region_first: BTreeMap<String, Option<String>>,
     pub regions: BTreeMap<String, Vec<TierFp>>,
     pub ai: BTreeMap<String, AiFp>,
@@ -242,6 +246,8 @@ pub struct OrderDocument {
     pub updated_at: String,
     #[serde(default)]
     pub region_strategy: String,
+    #[serde(default)]
+    pub ai_strategy: String,
     pub stats: OrderStats,
     pub fingerprint: OrderFingerprint,
     pub ai: BTreeMap<String, Vec<String>>,
@@ -692,8 +698,8 @@ pub fn select_speedtest_finalists(
         for s in scored.iter().filter(|s| s.rank == best_rank).take(2) {
             push_unique(s.name.clone());
         }
-        // 当 AI 最高档为 T1/T2 时，去重补充同区最快 1 个干净节点（rank <= 3），确保低速降档时有公平的实测替补
-        if best_rank < 3 {
+        // 非严格纯净度模式下，当 AI 最高档为 T1/T2 时，去重补充同区最快 1 个干净节点（rank <= 3），确保低速降档或三维评分有公平实测替补
+        if policy.ai_strategy != AiStrategy::PurityStrict && best_rank < 3 {
             if let Some(clean_fast) = scored
                 .iter()
                 .filter(|s| s.rank <= 3)
@@ -951,54 +957,110 @@ pub fn build_order_document(
         let is_stalled = |s: &ScoredNode| s.speed_tested && s.speed_mbps.unwrap_or(0.0) < 5.0;
         let is_slow = |s: &ScoredNode| s.speed_tested && s.speed_mbps.unwrap_or(0.0) < min_speed;
 
-        // AI 组低速自动降档保护（仅影响 AI 组有效排序，不改变 summary 中真实 IP 纯净度档位）：
-        // - 实测 < 5 Mbps 或测速失败：降 2 档；实测 < speed_min_mbps：降 1 档
-        // - 安全底线：原本干净的节点 (T1/T2/T3) 最高只降至 rank=3 (T3 干净机房同级)，绝不降到 T4a/T4b/T4c 脏 IP 之下
-        for s in &mut scored {
-            if s.rank >= 7 || !s.speed_tested {
-                continue;
-            }
-            let drop_steps: u8 = if is_stalled(s) {
-                2
-            } else if is_slow(s) {
-                1
-            } else {
-                0
-            };
-            if drop_steps > 0 {
-                let floor_rank = if s.rank <= 3 { 3 } else { 6 };
-                let new_rank = s.rank.saturating_add(drop_steps).min(floor_rank);
-                if new_rank > s.rank {
-                    s.rank = new_rank;
-                    s.tier = tier_name(new_rank).to_string();
-                }
-            }
-        }
-
-        // AI 组排序：1) 经低速保护后的有效纯净度 rank 优先；2) 同档内剔除实测断流 (<5Mbps) 垫底；
-        // 3) 同档内综合分降序（融合实测速度 + AI 延迟）；4) 延迟升序 + 名称
-        scored.sort_by(|a, b| {
-            a.rank
-                .cmp(&b.rank)
-                .then_with(|| is_stalled(a).cmp(&is_stalled(b)))
-                .then_with(|| b.composite_score.total_cmp(&a.composite_score))
-                .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-
         let old_first = prev_order
             .and_then(|po| po.ai.get(&ai_group))
             .and_then(|v| v.first())
             .map(String::as_str);
-        let best_rank = scored.first().map(|s| s.rank).unwrap_or(99);
-        if let Some(of) = old_first {
-            if let Some(pos) = scored
-                .iter()
-                .position(|s| s.name == of && s.rank == best_rank && !is_slow(s))
-            {
-                if pos > 0 {
-                    let item = scored.remove(pos);
-                    scored.insert(0, item);
+
+        match policy.ai_strategy {
+            AiStrategy::PurityBalanced => {
+                // 纯净度优先 + 低速安全让位：仅影响 AI 组有效排序，不改变 summary 真实档位
+                // 干净节点 (T1/T2/T3) 最高只降至 rank=3 (T3 同级)，绝不降到 T4a/T4b/T4c 脏 IP 之下
+                for s in &mut scored {
+                    if s.rank >= 7 || !s.speed_tested {
+                        continue;
+                    }
+                    let drop_steps: u8 = if is_stalled(s) {
+                        2
+                    } else if is_slow(s) {
+                        1
+                    } else {
+                        0
+                    };
+                    if drop_steps > 0 {
+                        let floor_rank = if s.rank <= 3 { 3 } else { 6 };
+                        let new_rank = s.rank.saturating_add(drop_steps).min(floor_rank);
+                        if new_rank > s.rank {
+                            s.rank = new_rank;
+                            s.tier = tier_name(new_rank).to_string();
+                        }
+                    }
+                }
+                scored.sort_by(|a, b| {
+                    a.rank
+                        .cmp(&b.rank)
+                        .then_with(|| is_stalled(a).cmp(&is_stalled(b)))
+                        .then_with(|| b.composite_score.total_cmp(&a.composite_score))
+                        .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                let best_rank = scored.first().map(|s| s.rank).unwrap_or(99);
+                if let Some(of) = old_first {
+                    if let Some(pos) = scored
+                        .iter()
+                        .position(|s| s.name == of && s.rank == best_rank && !is_slow(s))
+                    {
+                        if pos > 0 {
+                            let item = scored.remove(pos);
+                            scored.insert(0, item);
+                        }
+                    }
+                }
+            }
+            AiStrategy::PurityStrict => {
+                // 严格纯净度优先：绝不跨档降级，仅同档内断流垫底 + 综合分降序，粘性保旧首位防飘 IP
+                scored.sort_by(|a, b| {
+                    a.rank
+                        .cmp(&b.rank)
+                        .then_with(|| is_stalled(a).cmp(&is_stalled(b)))
+                        .then_with(|| b.composite_score.total_cmp(&a.composite_score))
+                        .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                let best_rank = scored.first().map(|s| s.rank).unwrap_or(99);
+                if let Some(of) = old_first {
+                    if let Some(pos) = scored
+                        .iter()
+                        .position(|s| s.name == of && s.rank == best_rank && !is_stalled(s))
+                    {
+                        if pos > 0 {
+                            let item = scored.remove(pos);
+                            scored.insert(0, item);
+                        }
+                    }
+                }
+            }
+            AiStrategy::Weighted => {
+                // 三维综合评分优先：融合纯净度 + 延迟 + 速度直接排序，带 sticky_score_margin 防震荡粘性
+                scored.sort_by(|a, b| {
+                    b.composite_score
+                        .total_cmp(&a.composite_score)
+                        .then_with(|| {
+                            b.speed_mbps
+                                .unwrap_or(-1.0)
+                                .total_cmp(&a.speed_mbps.unwrap_or(-1.0))
+                        })
+                        .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
+                        .then_with(|| a.rank.cmp(&b.rank))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                if let (Some(of), Some(top)) = (old_first, scored.first()) {
+                    let top_score = top.composite_score;
+                    let margin = f64::from(policy.sticky_score_margin);
+                    if let Some(pos) = scored.iter().position(|s| {
+                        let speed_ok = !s.speed_tested || s.speed_mbps.unwrap_or(0.0) >= min_speed;
+                        let delay_ok = s.delay.is_some_and(|d| d <= policy.delay_penalty_ms);
+                        s.name == of
+                            && s.rank < 8
+                            && speed_ok
+                            && delay_ok
+                            && (top_score - s.composite_score) <= margin
+                    }) {
+                        if pos > 0 {
+                            let item = scored.remove(pos);
+                            scored.insert(0, item);
+                        }
+                    }
                 }
             }
         }
@@ -1082,10 +1144,12 @@ pub fn build_order_document(
     });
 
     let strategy_str = policy.region_strategy.as_str().to_string();
+    let ai_strategy_str = policy.ai_strategy.as_str().to_string();
     OrderDocument {
         profile: profile.to_string(),
         updated_at,
         region_strategy: strategy_str.clone(),
+        ai_strategy: ai_strategy_str.clone(),
         stats: OrderStats {
             total: uniq_names.len(),
             valid_quality: valid_names.len(),
@@ -1099,6 +1163,7 @@ pub fn build_order_document(
         },
         fingerprint: OrderFingerprint {
             region_strategy: strategy_str,
+            ai_strategy: ai_strategy_str,
             region_first: region_first_fp,
             regions: regions_fp,
             ai: ai_fp,
@@ -1402,6 +1467,7 @@ mod tests {
             profile: "test".into(),
             updated_at: "t0".into(),
             region_strategy: "weighted_fallback".into(),
+            ai_strategy: "purity_balanced".into(),
             stats: OrderStats::default(),
             fingerprint: OrderFingerprint::default(),
             ai: BTreeMap::new(),
@@ -1587,5 +1653,49 @@ mod tests {
         let nodes_no_t3 = vec![nodes_with_t3[0].clone(), nodes_with_t3[2].clone()];
         let doc2 = build_order_document("test", "t2".into(), &nodes_no_t3, &probes, &cache, None, ScoringPolicy::default(), 10, 0, 2, 0, SpeedRunStats::default());
         assert_eq!(doc2.ai["美国-AI-自动"], vec!["US-T2-Slow", "US-T4c-Dirty-Fast"]);
+
+        // 切换为 PurityStrict：死守最高纯净度档，即便 T2 仅 5.3Mbps 也排在 T3 171Mbps 之前
+        let doc_strict = build_order_document(
+            "test",
+            "t3".into(),
+            &nodes_with_t3,
+            &probes,
+            &cache,
+            Some(&doc1),
+            ScoringPolicy {
+                ai_strategy: AiStrategy::PurityStrict,
+                ..ScoringPolicy::default()
+            },
+            10,
+            3,
+            0,
+            0,
+            SpeedRunStats::default(),
+        );
+        assert_eq!(doc_strict.ai["美国-AI-自动"][0], "US-T2-Slow");
+        assert_eq!(doc_strict.ai_strategy, "purity_strict");
+        assert_ne!(doc1.fingerprint, doc_strict.fingerprint);
+
+        // 切换为 Weighted：按三维综合评分排序，高速节点直接胜出
+        let doc_weighted = build_order_document(
+            "test",
+            "t4".into(),
+            &nodes_no_t3,
+            &probes,
+            &cache,
+            Some(&doc2),
+            ScoringPolicy {
+                ai_strategy: AiStrategy::Weighted,
+                ..ScoringPolicy::default()
+            },
+            10,
+            2,
+            0,
+            0,
+            SpeedRunStats::default(),
+        );
+        assert_eq!(doc_weighted.ai["美国-AI-自动"][0], "US-T4c-Dirty-Fast");
+        assert_eq!(doc_weighted.ai_strategy, "weighted");
+        assert_ne!(doc2.fingerprint, doc_weighted.fingerprint);
     }
 }

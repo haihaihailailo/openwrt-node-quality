@@ -36,7 +36,7 @@ var callSetConfig = rpc.declare({
 	params: [
 		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
 		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
-		'delay_penalty_ms', 'region_strategy', 'region_delay_gap_ms', 'region_delay_ratio_pct',
+		'delay_penalty_ms', 'region_strategy', 'ai_strategy', 'region_delay_gap_ms', 'region_delay_ratio_pct',
 		'speedtest_enabled', 'speedtest_url', 'speedtest_top_k', 'speedtest_threads',
 		'speedtest_max_secs', 'speedtest_max_mb', 'speedtest_manual_threads', 'speedtest_manual_secs', 'speedtest_manual_mb',
 		'speed_cache_ttl_hours', 'weight_purity', 'weight_delay', 'weight_speed',
@@ -109,6 +109,22 @@ var REGION_STRATEGY_MAP = {
 	latency_first: '低延迟优先',
 	balanced: '均衡降档',
 	purity_first: '严格纯净度'
+};
+var AI_STRATEGY_MAP = {
+	purity_balanced: '纯净优先·低速让位',
+	purity_strict: '严格纯净度',
+	weighted: '三维综合评分'
+};
+var REGION_STRATEGY_HINT = {
+	weighted_fallback: '按纯净度 + 延迟 + 实测速度三维综合分生成 Fallback 固定顺位，并按防震荡分差保护首位减少切换。',
+	latency_first: '保持 Mihomo 原生 URL-Test 实时择优（不锁固定顺位），仅依赖低延迟自动切换。',
+	balanced: '按 8 档纯净度分层，但若高纯净度节点相对同区最快明显高延迟，自动降档兜底避免锁死慢节点。',
+	purity_first: '严格按 8 档 IP 纯净度由高到低回退，优先保证最高纯净度出口。'
+};
+var AI_STRATEGY_HINT = {
+	purity_balanced: '坚守 8 档纯净度优先；当高纯净度节点实测低于低速阈值时自动降档向同区高速干净节点（T1-T3）让位，绝不降进脏 IP（T4+）。',
+	purity_strict: '严格死守最高纯净度档（T1/T2），绝不跨档降级；仅在同一纯净度档位内按速度优选并避开断流节点。',
+	weighted: '与普通地区同口径，按纯净度 + 延迟 + 实测速度三维综合评分排序并启用防震荡分差，极致追求响应速度。'
 };
 var UPDATE_STAGE_MAP = {
 	idle: '空闲',
@@ -501,12 +517,13 @@ return view.extend({
 			'当前生效：' + (st.active_profile || '-'),
 			'可用订阅：' + availCount + ' 份',
 			'地区策略：' + (REGION_STRATEGY_MAP[st.region_strategy] || '综合评分顺位'),
+			'AI 策略：' + (AI_STRATEGY_MAP[st.ai_strategy] || '纯净优先·低速让位'),
 			'内核：' + (st.clash_running ? ('运行中 (PID ' + st.clash_pid + ')') : '未运行'),
 			'并发槽：' + (st.ready_slots || 0) + ' 路',
 			'每日定时：' + (st.cron || '-'),
 			'IP 缓存：' + (st.cache_entries || 0) + ' 条',
 			'速度缓存：' + (st.speed_cache_entries || 0) + ' 条',
-			'v' + (st.version || '1.4.3')
+			'v' + (st.version || '1.5.0')
 		];
 
 		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
@@ -822,10 +839,17 @@ return view.extend({
 		var aiKeys = aiOrder.filter(function(k) { return cur.ai && cur.ai[k]; });
 		Object.keys(cur.ai || {}).forEach(function(k) { if (aiKeys.indexOf(k) < 0) aiKeys.push(k); });
 
+		var docAiStrat = cur.ai_strategy || 'purity_balanced';
+		var cfgAiStrat = (this.state.config && this.state.config.ai_strategy) || st.ai_strategy || docAiStrat;
+		var aiSubTitle = 'Fallback · ' + (AI_STRATEGY_MAP[docAiStrat] || '纯净优先·低速让位');
+		if (cfgAiStrat !== docAiStrat) {
+			aiSubTitle += ' · 已设为' + (AI_STRATEGY_MAP[cfgAiStrat] || cfgAiStrat) + '，待下次检测生效';
+		}
+
 		var aiBox = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
 				E('span', {}, 'AI 固定顺位组'),
-				E('small', {}, 'Fallback 死守第 1 位，同档粘性防飘 IP')
+				E('small', {}, aiSubTitle)
 			])
 		]);
 		if (aiKeys.length === 0) {
@@ -1223,7 +1247,7 @@ return view.extend({
 		var c = this.state.config || {
 			enabled: true, cron_enabled: true, cron_hour: 4, cron_minute: 30,
 			cache_ttl_hours: 72, cache_prune_days: 7, max_cache_entries: 2000,
-			delay_penalty_ms: 1500, region_strategy: 'weighted_fallback',
+			delay_penalty_ms: 1500, region_strategy: 'weighted_fallback', ai_strategy: 'purity_balanced',
 			region_delay_gap_ms: 50, region_delay_ratio_pct: 180,
 			speedtest_enabled: true,
 			speedtest_url: 'https://speed.cloudflare.com/__down?bytes=50000000',
@@ -1237,6 +1261,7 @@ return view.extend({
 			update_repo: 'haihaihailailo/openwrt-node-quality'
 		};
 		var curStrategy = c.region_strategy || 'weighted_fallback';
+		var curAiStrategy = c.ai_strategy || 'purity_balanced';
 		var curGap = c.region_delay_gap_ms != null ? c.region_delay_gap_ms : 50;
 		var curRatio = c.region_delay_ratio_pct != null ? c.region_delay_ratio_pct : 180;
 
@@ -1270,24 +1295,35 @@ return view.extend({
 			]);
 		}
 
+		var regionNoteEl = E('div', { 'class': 'nq-strategy-note' }, '');
+		var aiNoteEl = E('div', { 'class': 'nq-strategy-note' }, '');
+		var presetHintEl = E('div', { 'class': 'nq-preset-hint' }, '点击上方场景预设可自动填入推荐策略与权重，核对或微调后点击底部「保存设置」生效。');
+
 		function syncConditionalFields() {
-			var isBal = refs.region_strategy && refs.region_strategy.value === 'balanced';
+			var regVal = refs.region_strategy ? refs.region_strategy.value : curStrategy;
+			var aiVal = refs.ai_strategy ? refs.ai_strategy.value : curAiStrategy;
+			var isBal = regVal === 'balanced';
+			var needsSticky = regVal === 'weighted_fallback' || aiVal === 'weighted';
 			if (refs.region_delay_gap_ms) refs.region_delay_gap_ms.disabled = !isBal;
 			if (refs.region_delay_ratio_pct) refs.region_delay_ratio_pct.disabled = !isBal;
+			if (refs.sticky_score_margin) refs.sticky_score_margin.disabled = !needsSticky;
 			var spOn = refs.speedtest_enabled ? !!refs.speedtest_enabled.checked : true;
 			if (refs.speedtest_top_k) refs.speedtest_top_k.disabled = !spOn;
 			if (refs.speedtest_threads) refs.speedtest_threads.disabled = !spOn;
 			if (refs.speedtest_max_secs) refs.speedtest_max_secs.disabled = !spOn;
 			if (refs.speedtest_max_mb) refs.speedtest_max_mb.disabled = !spOn;
+			regionNoteEl.textContent = REGION_STRATEGY_HINT[regVal] || '';
+			aiNoteEl.textContent = AI_STRATEGY_HINT[aiVal] || '';
 		}
 
+		// 1. 普通地区自动组设置控件
 		var strategySel = E('select', {
 			'class': 'nq-select',
 			'change': syncConditionalFields
 		}, [
-			E('option', { 'value': 'weighted_fallback', 'selected': curStrategy === 'weighted_fallback' ? 'selected' : null }, '综合评分固定顺位（推荐，纯净度+延迟+速度 Fallback）'),
-			E('option', { 'value': 'latency_first', 'selected': curStrategy === 'latency_first' ? 'selected' : null }, '低延迟优先（原生 URL-Test，仅 AI 组锁定纯净度）'),
-			E('option', { 'value': 'balanced', 'selected': curStrategy === 'balanced' ? 'selected' : null }, '均衡（纯净度优先，同区高延迟自动降档）'),
+			E('option', { 'value': 'weighted_fallback', 'selected': curStrategy === 'weighted_fallback' ? 'selected' : null }, '综合评分固定顺位（推荐，纯净度+延迟+速度）'),
+			E('option', { 'value': 'latency_first', 'selected': curStrategy === 'latency_first' ? 'selected' : null }, '低延迟优先（原生 URL-Test 实时测延迟）'),
+			E('option', { 'value': 'balanced', 'selected': curStrategy === 'balanced' ? 'selected' : null }, '均衡降档（纯净度优先，同区高延迟降档）'),
 			E('option', { 'value': 'purity_first', 'selected': curStrategy === 'purity_first' ? 'selected' : null }, '严格纯净度优先（全地区按 8 档回退）')
 		]);
 		refs.region_strategy = strategySel;
@@ -1295,10 +1331,28 @@ return view.extend({
 			E('label', {}, '普通地区自动组策略'),
 			strategySel
 		]);
-
+		var stickyField = numField('sticky_score_margin', '冠军防震荡分差 (0-30)', 0, 30, 5);
 		var gapField = numField('region_delay_gap_ms', '均衡降档延迟差值 (ms, 20-1000)', 20, 1000, curGap);
 		var ratioField = numField('region_delay_ratio_pct', '均衡降档延迟倍率 (%, 110-500)', 110, 500, curRatio);
 
+		// 2. AI 自动组设置控件
+		var aiStrategySel = E('select', {
+			'class': 'nq-select',
+			'change': syncConditionalFields
+		}, [
+			E('option', { 'value': 'purity_balanced', 'selected': curAiStrategy === 'purity_balanced' ? 'selected' : null }, '纯净优先 · 低速安全让位（推荐，绝不降进脏 IP）'),
+			E('option', { 'value': 'purity_strict', 'selected': curAiStrategy === 'purity_strict' ? 'selected' : null }, '严格纯净度优先（死守最高档，仅同档按速度优选）'),
+			E('option', { 'value': 'weighted', 'selected': curAiStrategy === 'weighted' ? 'selected' : null }, '三维综合评分（与普通区同口径，速度优先）')
+		]);
+		refs.ai_strategy = aiStrategySel;
+		var aiStrategyField = E('div', { 'class': 'nq-field' }, [
+			E('label', {}, 'AI 自动组策略'),
+			aiStrategySel
+		]);
+		var minMbpsField = numField('speed_min_mbps', '低速让位 / 扣分阈值 (Mbps, 1-200)', 1, 200, 15);
+		var delayPenField = numField('delay_penalty_ms', '超高延迟降档阈值 (ms, 200-10000)', 200, 10000, 1500);
+
+		// 3. 下载测速与三维综合权重控件
 		var spEnabledField = checkField('speedtest_enabled', '启用巡检决赛圈自动限流测速', syncConditionalFields);
 		var spUrlField = textField('speedtest_url', '测速下载 URL（仅公网 http/https）', 'https://speed.cloudflare.com/__down?bytes=50000000', 'https://speed.cloudflare.com/__down?bytes=50000000');
 		var spTopKField = numField('speedtest_top_k', '每地区决赛圈测速数量 Top-K (1-6)', 1, 6, 3);
@@ -1312,8 +1366,79 @@ return view.extend({
 		var wPurityField = numField('weight_purity', '纯净度权重 (0-100)', 0, 100, 25);
 		var wDelayField = numField('weight_delay', '延迟权重 (0-100)', 0, 100, 35);
 		var wSpeedField = numField('weight_speed', '速度权重 (0-100)', 0, 100, 40);
-		var stickyField = numField('sticky_score_margin', '冠军防震荡分差 (0-30)', 0, 30, 5);
-		var minMbpsField = numField('speed_min_mbps', '低速惩罚阈值 (Mbps, 1-200)', 1, 200, 15);
+
+		// 4. 一键场景预设
+		var presets = [
+			{
+				label: '日常均衡（推荐）',
+				desc: '普通区综合评分顺位 + AI 纯净优先低速安全让位（权重 25 / 35 / 40）',
+				vals: { region_strategy: 'weighted_fallback', ai_strategy: 'purity_balanced', weight_purity: 25, weight_delay: 35, weight_speed: 40, speed_min_mbps: 15, sticky_score_margin: 5 }
+			},
+			{
+				label: '极致速度',
+				desc: '普通区与 AI 组均按三维综合评分选最快节点（权重 15 / 35 / 50）',
+				vals: { region_strategy: 'weighted_fallback', ai_strategy: 'weighted', weight_purity: 15, weight_delay: 35, weight_speed: 50, speed_min_mbps: 20, sticky_score_margin: 5 }
+			},
+			{
+				label: '原生低延迟',
+				desc: '普通区保持原生 URL-Test 实时低延迟 + AI 纯净优先低速让位',
+				vals: { region_strategy: 'latency_first', ai_strategy: 'purity_balanced', weight_purity: 25, weight_delay: 35, weight_speed: 40, speed_min_mbps: 15, sticky_score_margin: 5 }
+			},
+			{
+				label: '严格纯净',
+				desc: '普通区与 AI 组均死守最高 8 档 IP 纯净度（权重 50 / 25 / 25）',
+				vals: { region_strategy: 'purity_first', ai_strategy: 'purity_strict', weight_purity: 50, weight_delay: 25, weight_speed: 25, speed_min_mbps: 10, sticky_score_margin: 5 }
+			}
+		];
+
+		var presetPanel = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '场景预设（一键填入，可继续微调）'),
+				E('small', {}, '保存至 /etc/openclash/node-quality/config.json')
+			]),
+			E('div', { 'class': 'nq-preset-bar' }, presets.map(function(pr) {
+				return E('button', {
+					'class': 'nq-btn',
+					'title': pr.desc,
+					'click': function() {
+						Object.keys(pr.vals).forEach(function(k) {
+							if (refs[k]) refs[k].value = String(pr.vals[k]);
+						});
+						syncConditionalFields();
+						presetHintEl.textContent = '已填入「' + pr.label + '」：' + pr.desc + '（请点击页面底部「保存设置」生效）';
+					}
+				}, pr.label);
+			})),
+			presetHintEl
+		]);
+
+		var normalPanel = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '普通地区自动组设置'),
+				E('small', {}, '香港 / 新加坡 / 日本 / 美国 / 台湾 / 越南-自动')
+			]),
+			E('div', { 'class': 'nq-form-grid' }, [
+				strategyField,
+				stickyField,
+				gapField,
+				ratioField
+			]),
+			regionNoteEl
+		]);
+
+		var aiPanel = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, 'AI 自动组设置'),
+				E('small', {}, '美国 / 日本 / 新加坡-AI-自动')
+			]),
+			E('div', { 'class': 'nq-form-grid' }, [
+				aiStrategyField,
+				minMbpsField,
+				delayPenField
+			]),
+			aiNoteEl
+		]);
+
 		syncConditionalFields();
 
 		var msgBox = E('div');
@@ -1321,6 +1446,7 @@ return view.extend({
 			'class': 'nq-btn nq-btn-primary',
 			'click': function() {
 				var prevStrat = (self.state.config && self.state.config.region_strategy) || curStrategy;
+				var prevAiStrat = (self.state.config && self.state.config.ai_strategy) || curAiStrategy;
 				var payload = {
 					enabled: !!refs.enabled.checked,
 					cron_enabled: !!refs.cron_enabled.checked,
@@ -1331,6 +1457,7 @@ return view.extend({
 					max_cache_entries: parseInt(refs.max_cache_entries.value, 10),
 					delay_penalty_ms: parseInt(refs.delay_penalty_ms.value, 10),
 					region_strategy: String(refs.region_strategy.value || 'weighted_fallback'),
+					ai_strategy: String(refs.ai_strategy.value || 'purity_balanced'),
 					region_delay_gap_ms: parseInt(refs.region_delay_gap_ms.value, 10),
 					region_delay_ratio_pct: parseInt(refs.region_delay_ratio_pct.value, 10),
 					speedtest_enabled: !!refs.speedtest_enabled.checked,
@@ -1359,7 +1486,7 @@ return view.extend({
 				callSetConfig(
 					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
 					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
-					payload.delay_penalty_ms, payload.region_strategy, payload.region_delay_gap_ms, payload.region_delay_ratio_pct,
+					payload.delay_penalty_ms, payload.region_strategy, payload.ai_strategy, payload.region_delay_gap_ms, payload.region_delay_ratio_pct,
 					payload.speedtest_enabled, payload.speedtest_url, payload.speedtest_top_k, payload.speedtest_threads,
 					payload.speedtest_max_secs, payload.speedtest_max_mb, payload.speedtest_manual_threads, payload.speedtest_manual_secs, payload.speedtest_manual_mb,
 					payload.speed_cache_ttl_hours, payload.weight_purity, payload.weight_delay, payload.weight_speed,
@@ -1370,9 +1497,9 @@ return view.extend({
 					saveBtn.disabled = false;
 					if (res && res.ok) {
 						self.state.config = res.config;
-						var stratChanged = res.config && res.config.region_strategy !== prevStrat;
+						var stratChanged = res.config && (res.config.region_strategy !== prevStrat || res.config.ai_strategy !== prevAiStrat);
 						var okText = stratChanged
-							? '设置已保存并同步定时任务（地区策略变更将在下次检测或重载 OpenClash 后生效）'
+							? '设置已保存并同步定时任务（策略变更将在下次点击「检测此订阅」或定时巡检后立即生效，未过期缓存 0 流量秒算）'
 							: '设置已保存并同步定时任务';
 						msgBox.appendChild(E('div', { 'class': 'nq-banner nq-ok', 'style': 'margin-top:10px;margin-bottom:0;' }, okText));
 						callStatus().then(function(st) {
@@ -1388,32 +1515,10 @@ return view.extend({
 			}
 		}, '保存设置');
 
-		this.bodyEl.appendChild(E('div', { 'class': 'nq-panel' }, [
+		var speedPanel = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
-				E('span', {}, '运行与定时参数'),
-				E('small', {}, '保存至 /etc/openclash/node-quality/config.json')
-			]),
-			E('div', { 'class': 'nq-form-grid' }, [
-				checkField('enabled', '启用节点质量动态优选'),
-				checkField('cron_enabled', '启用每日定时检测'),
-				checkField('auto_reload', '排序变更时自动重载 OpenClash'),
-				checkField('cron_all_profiles', '每日定时检测全部订阅（非当前走隔离沙盒）'),
-				strategyField,
-				gapField,
-				ratioField,
-				numField('cron_hour', '定时小时 (0-23)', 0, 23, 4),
-				numField('cron_minute', '定时分钟 (0-59)', 0, 59, 30),
-				numField('concurrency', '并发探测路数 (1-8)', 1, 8, 4),
-				numField('cache_ttl_hours', 'IP 缓存有效期 (小时, 1-720)', 1, 720, 72),
-				numField('cache_prune_days', '缓存最长保留 (天, 1-30)', 1, 30, 7),
-				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000, 2000),
-				numField('delay_penalty_ms', '高延迟降档阈值 (ms, 200-10000)', 200, 10000, 1500),
-				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100, 50),
-				textField('update_repo', 'GitHub 更新仓库 (owner/repo)', 'haihaihailailo/openwrt-node-quality', 'haihaihailailo/openwrt-node-quality')
-			]),
-			E('div', { 'class': 'nq-section-title' }, [
 				E('span', {}, '下载测速与三维综合权重'),
-				E('small', {}, '三项权重自动按比例归一化；AI 组坚守纯净度第一，低速干净节点仅向高速干净节点让位')
+				E('small', {}, '三项权重自动按比例归一化，用于普通区综合顺位与 AI 组优选')
 			]),
 			E('div', { 'class': 'nq-form-grid' }, [
 				spEnabledField,
@@ -1428,13 +1533,37 @@ return view.extend({
 				spTtlField,
 				wPurityField,
 				wDelayField,
-				wSpeedField,
-				stickyField,
-				minMbpsField
+				wSpeedField
+			])
+		]);
+
+		var basePanel = E('div', { 'class': 'nq-panel' }, [
+			E('div', { 'class': 'nq-panel-title' }, [
+				E('span', {}, '基础运行、定时任务与在线更新'),
+				E('small', {}, '零常驻进程，定时由系统 cron 触发')
+			]),
+			E('div', { 'class': 'nq-form-grid' }, [
+				checkField('enabled', '启用节点质量动态优选'),
+				checkField('cron_enabled', '启用每日定时检测'),
+				checkField('auto_reload', '排序变更时自动重载 OpenClash'),
+				checkField('cron_all_profiles', '每日定时检测全部订阅（非当前走隔离沙盒）'),
+				numField('cron_hour', '定时小时 (0-23)', 0, 23, 4),
+				numField('cron_minute', '定时分钟 (0-59)', 0, 59, 30),
+				numField('concurrency', '并发探测路数 (1-8)', 1, 8, 4),
+				numField('cache_ttl_hours', 'IP 缓存有效期 (小时, 1-720)', 1, 720, 72),
+				numField('cache_prune_days', '缓存最长保留 (天, 1-30)', 1, 30, 7),
+				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000, 2000),
+				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100, 50),
+				textField('update_repo', 'GitHub 更新仓库 (owner/repo)', 'haihaihailailo/openwrt-node-quality', 'haihaihailailo/openwrt-node-quality')
 			]),
 			E('div', { 'class': 'nq-actions' }, [saveBtn]),
 			msgBox
-		]));
+		]);
+
+		this.bodyEl.appendChild(presetPanel);
+		this.bodyEl.appendChild(E('div', { 'class': 'nq-two-col' }, [normalPanel, aiPanel]));
+		this.bodyEl.appendChild(speedPanel);
+		this.bodyEl.appendChild(basePanel);
 	},
 
 	renderLog: function() {

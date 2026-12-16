@@ -54,6 +54,42 @@ impl RegionStrategy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiStrategy {
+    /// 纯净度优先 + 低速安全让位：坚守 8 档纯净度，仅低速干净节点自动让位给同区高速干净节点（T1-T3），绝不降进脏 IP（默认）
+    PurityBalanced,
+    /// 严格纯净度优先：死守最高纯净度档，绝不跨档，仅同档内按速度破平
+    PurityStrict,
+    /// 三维综合评分优先：按纯净度 + 延迟 + 速度综合分排序（带冠军防震荡粘性）
+    Weighted,
+}
+
+impl Default for AiStrategy {
+    fn default() -> Self {
+        Self::PurityBalanced
+    }
+}
+
+impl AiStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PurityBalanced => "purity_balanced",
+            Self::PurityStrict => "purity_strict",
+            Self::Weighted => "weighted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "purity_balanced" => Some(Self::PurityBalanced),
+            "purity_strict" => Some(Self::PurityStrict),
+            "weighted" => Some(Self::Weighted),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -66,6 +102,7 @@ pub struct AppConfig {
     pub max_cache_entries: usize,
     pub delay_penalty_ms: u32,
     pub region_strategy: RegionStrategy,
+    pub ai_strategy: AiStrategy,
     pub region_delay_gap_ms: u32,
     pub region_delay_ratio_pct: u32,
     pub speedtest_enabled: bool,
@@ -103,6 +140,7 @@ impl Default for AppConfig {
             max_cache_entries: 2000,
             delay_penalty_ms: 1500,
             region_strategy: RegionStrategy::WeightedFallback,
+            ai_strategy: AiStrategy::PurityBalanced,
             region_delay_gap_ms: 50,
             region_delay_ratio_pct: 180,
             speedtest_enabled: true,
@@ -411,6 +449,7 @@ mod tests {
         assert_eq!(cfg.cron_minute, 30);
         assert_eq!(cfg.cache_ttl_hours, 72);
         assert_eq!(cfg.region_strategy, RegionStrategy::WeightedFallback);
+        assert_eq!(cfg.ai_strategy, AiStrategy::PurityBalanced);
         assert_eq!(cfg.region_delay_gap_ms, 50);
         assert_eq!(cfg.region_delay_ratio_pct, 180);
         assert!(cfg.speedtest_enabled);
@@ -433,6 +472,7 @@ mod tests {
         assert_eq!(cfg.cron_hour, 5);
         assert_eq!(cfg.delay_penalty_ms, 1200);
         assert_eq!(cfg.region_strategy, RegionStrategy::WeightedFallback);
+        assert_eq!(cfg.ai_strategy, AiStrategy::PurityBalanced);
         assert_eq!(cfg.region_delay_gap_ms, 50);
         assert_eq!(cfg.region_delay_ratio_pct, 180);
         assert!(cfg.speedtest_enabled);
@@ -445,6 +485,7 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(v13).unwrap();
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.region_strategy, RegionStrategy::LatencyFirst);
+        assert_eq!(cfg.ai_strategy, AiStrategy::PurityBalanced);
         assert!(cfg.speedtest_enabled);
     }
 

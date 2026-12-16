@@ -8,6 +8,7 @@
   "max_cache_entries": 2000,
   "delay_penalty_ms": 1500,
   "region_strategy": "weighted_fallback",
+  "ai_strategy": "purity_balanced",
   "region_delay_gap_ms": 50,
   "region_delay_ratio_pct": 180,
   "speedtest_enabled": true,
