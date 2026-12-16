@@ -17,13 +17,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use ureq::Agent;
 
-pub const DEFAULT_SPEEDTEST_URL: &str = "https://speed.cloudflare.com/__down?bytes=104857600";
+pub const DEFAULT_SPEEDTEST_URL: &str = "https://speed.cloudflare.com/__down?bytes=50000000";
 pub const MAX_SPEED_CACHE_ENTRIES: usize = 500;
 const UA: &str = concat!("openwrt-node-quality/", env!("CARGO_PKG_VERSION"));
 const READ_BUF_SIZE: usize = 32 * 1024; // 32 KiB 固定读缓冲区，流式丢弃零堆膨胀
 const WARMUP_MS: u64 = 400; // 单线程剔除 TCP 慢启动预热窗口
 const MULTI_WARMUP_MS: u64 = 600; // 多线程剔除多流建连与慢启动预热窗口
-const MAX_STREAM_ROUNDS: usize = 4; // 单流提前 EOF 时最多续拉轮数，兼容小文件 URL
+const MAX_STREAM_ROUNDS: usize = 6; // 单流提前 EOF 时最多续拉轮数，兼容 25/50MB 小文件 URL 跑满千兆
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SpeedSample {

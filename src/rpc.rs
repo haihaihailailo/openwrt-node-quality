@@ -79,7 +79,7 @@ pub fn handle_rpc_list() {
             "region_delay_gap_ms": 50,
             "region_delay_ratio_pct": 180,
             "speedtest_enabled": true,
-            "speedtest_url": "https://speed.cloudflare.com/__down?bytes=104857600",
+            "speedtest_url": "https://speed.cloudflare.com/__down?bytes=50000000",
             "speedtest_top_k": 3,
             "speedtest_threads": 2,
             "speedtest_max_secs": 3,

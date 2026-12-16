@@ -506,7 +506,7 @@ return view.extend({
 			'每日定时：' + (st.cron || '-'),
 			'IP 缓存：' + (st.cache_entries || 0) + ' 条',
 			'速度缓存：' + (st.speed_cache_entries || 0) + ' 条',
-			'v' + (st.version || '1.4.1')
+			'v' + (st.version || '1.4.2')
 		];
 
 		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
@@ -1226,7 +1226,7 @@ return view.extend({
 			delay_penalty_ms: 1500, region_strategy: 'weighted_fallback',
 			region_delay_gap_ms: 50, region_delay_ratio_pct: 180,
 			speedtest_enabled: true,
-			speedtest_url: 'https://speed.cloudflare.com/__down?bytes=104857600',
+			speedtest_url: 'https://speed.cloudflare.com/__down?bytes=50000000',
 			speedtest_top_k: 3, speedtest_threads: 2, speedtest_max_secs: 3, speedtest_max_mb: 25,
 			speedtest_manual_threads: 4, speedtest_manual_secs: 5, speedtest_manual_mb: 200,
 			speed_cache_ttl_hours: 24,
@@ -1300,7 +1300,7 @@ return view.extend({
 		var ratioField = numField('region_delay_ratio_pct', '均衡降档延迟倍率 (%, 110-500)', 110, 500, curRatio);
 
 		var spEnabledField = checkField('speedtest_enabled', '启用巡检决赛圈自动限流测速', syncConditionalFields);
-		var spUrlField = textField('speedtest_url', '测速下载 URL（仅公网 http/https）', 'https://speed.cloudflare.com/__down?bytes=104857600', 'https://speed.cloudflare.com/__down?bytes=104857600');
+		var spUrlField = textField('speedtest_url', '测速下载 URL（仅公网 http/https）', 'https://speed.cloudflare.com/__down?bytes=50000000', 'https://speed.cloudflare.com/__down?bytes=50000000');
 		var spTopKField = numField('speedtest_top_k', '每地区决赛圈测速数量 Top-K (1-6)', 1, 6, 3);
 		var spThreadsField = numField('speedtest_threads', '巡检测速并发连接数 (1-8)', 1, 8, 2);
 		var spMaxSecsField = numField('speedtest_max_secs', '巡检单节点测速限时 (秒, 2-15)', 2, 15, 3);

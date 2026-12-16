@@ -4,9 +4,9 @@
 mkdir -p /etc/openclash/node-quality/orders
 chmod 0755 /usr/bin/node-quality /usr/libexec/rpcd/luci.node-quality 2>/dev/null || true
 
-# 1. 幂等接入 OpenClash 自定义覆写钩子（自动兼容升级替换旧版脚本块）
+# 1. 幂等接入 OpenClash 自定义覆写钩子（已有 /usr/bin/node-quality hook 时保留用户自定义编排顺序）
 OV="/etc/openclash/custom/openclash_custom_overwrite.sh"
-if [ -f "$OV" ]; then
+if [ -f "$OV" ] && ! grep -Fq '/usr/bin/node-quality hook' "$OV"; then
   TMP_OV="${OV}.nq.$$"
   awk '
     /^# BEGIN LOCAL NODE QUALITY/ { skip=1; next }
