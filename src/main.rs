@@ -18,7 +18,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n  node-quality speedtest [--group <策略组> | --node <节点名>] [--secs <秒>] [--mb <MB>]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
+        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n  node-quality speedtest [--group <策略组> | --node <节点名>] [--secs <秒>] [--mb <MB>] [--threads <1-8>]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -119,6 +119,7 @@ fn main() -> ExitCode {
             let mut node: Option<String> = None;
             let mut secs: Option<u64> = None;
             let mut mb: Option<u64> = None;
+            let mut threads: Option<usize> = None;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -158,6 +159,15 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     }
+                    "--threads" => {
+                        if let Some(val) = args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                            threads = Some(val);
+                            i += 1;
+                        } else {
+                            eprintln!("--threads 需要提供 1-8 的并发连接数");
+                            return ExitCode::from(2);
+                        }
+                    }
                     other => {
                         if let Some(val) = other.strip_prefix("--group=") {
                             group = Some(val.to_string());
@@ -167,6 +177,8 @@ fn main() -> ExitCode {
                             secs = Some(val);
                         } else if let Some(val) = other.strip_prefix("--mb=").and_then(|v| v.parse::<u64>().ok()) {
                             mb = Some(val);
+                        } else if let Some(val) = other.strip_prefix("--threads=").and_then(|v| v.parse::<usize>().ok()) {
+                            threads = Some(val);
                         }
                     }
                 }
@@ -178,6 +190,7 @@ fn main() -> ExitCode {
                 node.as_deref(),
                 secs,
                 mb,
+                threads,
             ) {
                 Ok(st) => {
                     let ok = st.result.as_ref().is_some_and(|r| r.ok);

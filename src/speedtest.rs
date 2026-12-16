@@ -12,14 +12,18 @@ use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use ureq::Agent;
 
-pub const DEFAULT_SPEEDTEST_URL: &str = "https://speed.cloudflare.com/__down?bytes=26214400";
+pub const DEFAULT_SPEEDTEST_URL: &str = "https://speed.cloudflare.com/__down?bytes=104857600";
 pub const MAX_SPEED_CACHE_ENTRIES: usize = 500;
 const UA: &str = concat!("openwrt-node-quality/", env!("CARGO_PKG_VERSION"));
 const READ_BUF_SIZE: usize = 32 * 1024; // 32 KiB 固定读缓冲区，流式丢弃零堆膨胀
-const WARMUP_MS: u64 = 400; // 剔除 TCP 慢启动预热窗口
+const WARMUP_MS: u64 = 400; // 单线程剔除 TCP 慢启动预热窗口
+const MULTI_WARMUP_MS: u64 = 600; // 多线程剔除多流建连与慢启动预热窗口
+const MAX_STREAM_ROUNDS: usize = 4; // 单流提前 EOF 时最多续拉轮数，兼容小文件 URL
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SpeedSample {
@@ -27,6 +31,8 @@ pub struct SpeedSample {
     pub ttfb_ms: u32,
     pub bytes: u64,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub threads: usize,
     pub checked_at: u64,
     pub ok: bool,
     #[serde(default)]
@@ -276,6 +282,258 @@ pub fn measure_download_speed(
         ttfb_ms,
         bytes: total_bytes,
         elapsed_ms,
+        threads: 1,
+        checked_at,
+        ok: true,
+        error: String::new(),
+    }
+}
+
+/// 通过指定回环隔离槽执行多线程并发流式限流测速（全局时间 + 总字节双封顶，零落盘零堆累积）
+pub fn measure_download_speed_multi(
+    proxy_url: &str,
+    url: &str,
+    max_secs: u64,
+    max_bytes: u64,
+    threads: usize,
+) -> SpeedSample {
+    let threads = threads.clamp(1, 8);
+    let checked_at = now_unix();
+    if let Err(e) = validate_speedtest_url(url) {
+        return SpeedSample {
+            threads,
+            checked_at,
+            ok: false,
+            error: e,
+            ..Default::default()
+        };
+    }
+
+    let max_secs_clamped = max_secs.max(1);
+    let max_dur_ns = max_secs_clamped.saturating_mul(1_000_000_000);
+    let warmup_ms = if max_secs_clamped <= 2 {
+        WARMUP_MS
+    } else {
+        MULTI_WARMUP_MS
+    };
+    let warmup_ns = warmup_ms.saturating_mul(1_000_000);
+    let connect_deadline_ns = max_dur_ns.saturating_add(3_000_000_000);
+
+    let t0 = Instant::now();
+    let total_bytes = AtomicU64::new(0);
+    let steady_bytes = AtomicU64::new(0);
+    let first_byte_ns = AtomicU64::new(0);
+    let steady_start_ns = AtomicU64::new(0);
+    let last_byte_ns = AtomicU64::new(0);
+    let ok_streams = AtomicUsize::new(0);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let record_err = |msg: String| {
+        if let Ok(mut g) = first_err.lock() {
+            if g.is_none() {
+                *g = Some(msg);
+            }
+        }
+    };
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let total_ref = &total_bytes;
+            let steady_ref = &steady_bytes;
+            let fb_ref = &first_byte_ns;
+            let ss_ref = &steady_start_ns;
+            let lb_ref = &last_byte_ns;
+            let ok_ref = &ok_streams;
+            let rec_err = &record_err;
+            s.spawn(move || {
+                let agent = match build_proxied_agent(proxy_url, max_secs_clamped + 6) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        rec_err(e);
+                        return;
+                    }
+                };
+                let mut buf = [0u8; READ_BUF_SIZE];
+                for _round in 0..MAX_STREAM_ROUNDS {
+                    if total_ref.load(Ordering::Relaxed) >= max_bytes {
+                        break;
+                    }
+                    let now_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let fb_now = fb_ref.load(Ordering::Relaxed);
+                    if fb_now > 0 && now_ns >= fb_now.saturating_add(max_dur_ns) {
+                        break;
+                    }
+                    if fb_now == 0 && now_ns >= connect_deadline_ns {
+                        rec_err("首包超时".into());
+                        break;
+                    }
+
+                    let mut resp = match agent
+                        .get(url)
+                        .header("User-Agent", UA)
+                        .header("Cache-Control", "no-cache")
+                        .header("Accept-Encoding", "identity")
+                        .header("Connection", "close")
+                        .call()
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            rec_err(format!("连接失败: {e}"));
+                            break;
+                        }
+                    };
+                    let code = resp.status().as_u16();
+                    if !(200..300).contains(&code) {
+                        rec_err(format!("HTTP {code}"));
+                        break;
+                    }
+
+                    let mut reader = resp.body_mut().as_reader();
+                    let mut stream_got_data = false;
+                    let mut hit_eof = false;
+
+                    loop {
+                        let cur_total = total_ref.load(Ordering::Relaxed);
+                        if cur_total >= max_bytes {
+                            break;
+                        }
+                        let cur_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        let fb_cur = fb_ref.load(Ordering::Relaxed);
+                        if fb_cur > 0 && cur_ns >= fb_cur.saturating_add(max_dur_ns) {
+                            break;
+                        }
+                        if fb_cur == 0 && cur_ns >= connect_deadline_ns {
+                            rec_err("首包超时".into());
+                            break;
+                        }
+
+                        let remaining = (max_bytes - cur_total) as usize;
+                        let to_read = remaining.min(buf.len());
+                        match reader.read(&mut buf[..to_read]) {
+                            Ok(0) => {
+                                hit_eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                let tick_ns = t0
+                                    .elapsed()
+                                    .as_nanos()
+                                    .min(u64::MAX as u128)
+                                    .max(1) as u64;
+                                if !stream_got_data {
+                                    stream_got_data = true;
+                                    ok_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ = fb_ref.compare_exchange(
+                                    0,
+                                    tick_ns,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                                lb_ref.fetch_max(tick_ns, Ordering::Relaxed);
+
+                                // 精确截断总字节口径，避免多线程同时读完最后一块大幅超标
+                                let prev = total_ref.fetch_add(n as u64, Ordering::Relaxed);
+                                let accepted = if prev >= max_bytes {
+                                    0
+                                } else {
+                                    (n as u64).min(max_bytes - prev)
+                                };
+                                if accepted == 0 {
+                                    break;
+                                }
+
+                                let fb_val = fb_ref.load(Ordering::Acquire);
+                                if fb_val > 0 && tick_ns >= fb_val.saturating_add(warmup_ns) {
+                                    if ss_ref
+                                        .compare_exchange(
+                                            0,
+                                            tick_ns,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_err()
+                                    {
+                                        steady_ref.fetch_add(accepted, Ordering::Relaxed);
+                                    }
+                                }
+                                if fb_val > 0 && tick_ns >= fb_val.saturating_add(max_dur_ns) {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                if total_ref.load(Ordering::Relaxed) < 64 * 1024 {
+                                    rec_err(format!("读取流失败: {e}"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    // 仅当正常读完小文件 EOF 且剩余时间充足（>= 300ms）时继续下一轮流式拉取
+                    if !hit_eof {
+                        break;
+                    }
+                    let fb_after = fb_ref.load(Ordering::Relaxed);
+                    let now_after = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if fb_after > 0
+                        && now_after.saturating_add(300_000_000)
+                            >= fb_after.saturating_add(max_dur_ns)
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let total = total_bytes.load(Ordering::Relaxed).min(max_bytes);
+    let fb_ns = first_byte_ns.load(Ordering::Relaxed);
+    let err_msg = first_err
+        .into_inner()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "响应体为空".into());
+
+    if total == 0 || fb_ns == 0 || ok_streams.load(Ordering::Relaxed) == 0 {
+        return SpeedSample {
+            elapsed_ms,
+            threads,
+            checked_at,
+            ok: false,
+            error: err_msg,
+            ..Default::default()
+        };
+    }
+
+    let ttfb_ms = (fb_ns / 1_000_000).min(u32::MAX as u64) as u32;
+    let end_ns = last_byte_ns
+        .load(Ordering::Relaxed)
+        .max(fb_ns.saturating_add(1));
+    let ss_ns = steady_start_ns.load(Ordering::Relaxed);
+    let steady = steady_bytes.load(Ordering::Relaxed);
+
+    let raw_mbps = if ss_ns > 0 && end_ns > ss_ns {
+        let s_dur = (end_ns - ss_ns) as f64 / 1_000_000_000.0;
+        if s_dur >= 0.35 && steady >= 128 * 1024 {
+            (steady as f64 * 8.0) / (s_dur * 1_000_000.0)
+        } else {
+            let dl_dur = ((end_ns - fb_ns) as f64 / 1_000_000_000.0).max(0.05);
+            (total as f64 * 8.0) / (dl_dur * 1_000_000.0)
+        }
+    } else {
+        let dl_dur = ((end_ns - fb_ns) as f64 / 1_000_000_000.0).max(0.05);
+        (total as f64 * 8.0) / (dl_dur * 1_000_000.0)
+    };
+
+    let rounded = (raw_mbps * 10.0).round() / 10.0;
+    SpeedSample {
+        speed_mbps: rounded.max(0.0),
+        ttfb_ms,
+        bytes: total,
+        elapsed_ms,
+        threads,
         checked_at,
         ok: true,
         error: String::new(),
@@ -448,13 +706,14 @@ fn pid_exists(_pid: u32) -> bool {
     true
 }
 
-/// 手动单节点 / 策略组当前出口测速（经隔离槽执行，不干扰主网，自动回写速度缓存与看板）
+/// 手动单节点 / 策略组当前出口测速（经隔离槽多线程执行，不干扰主网，自动回写速度缓存与看板）
 pub fn run_manual_speedtest(
     paths: &Paths,
     target_group: Option<&str>,
     target_node: Option<&str>,
     secs_override: Option<u64>,
     mb_override: Option<u64>,
+    threads_override: Option<usize>,
 ) -> Result<SpeedtestState, String> {
     if paths.lock_dir.exists() {
         return Err("节点质量检测任务正在运行，请等待完成后再测速".into());
@@ -523,11 +782,19 @@ pub fn run_manual_speedtest(
             .clamp(2, 15);
         let max_mb = mb_override
             .unwrap_or(cfg.speedtest_manual_mb)
-            .clamp(2, 100);
+            .clamp(2, 1000);
+        let threads = threads_override
+            .unwrap_or(cfg.speedtest_manual_threads)
+            .clamp(1, 8);
         let max_bytes = max_mb * 1024 * 1024;
         let proxy_url = client.build_proxy_url(slot.port);
-        let agent = build_proxied_agent(&proxy_url, max_secs + 6)?;
-        let sample = measure_download_speed(&agent, &cfg.speedtest_url, max_secs, max_bytes);
+        let sample = measure_download_speed_multi(
+            &proxy_url,
+            &cfg.speedtest_url,
+            max_secs,
+            max_bytes,
+            threads,
+        );
 
         if sample.ok {
             let now = now_unix();
@@ -557,10 +824,11 @@ pub fn run_manual_speedtest(
             &paths.log_file,
             cfg.max_log_bytes,
             &format!(
-                "SPEEDTEST_MANUAL: profile={} target={} node={} ok={} speed={:.1}Mbps ttfb={}ms bytes={} elapsed={}ms err={}",
+                "SPEEDTEST_MANUAL: profile={} target={} node={} threads={} ok={} speed={:.1}Mbps ttfb={}ms bytes={} elapsed={}ms err={}",
                 client.profile_name,
                 req_target,
                 leaf_node,
+                sample.threads,
                 sample.ok,
                 sample.speed_mbps,
                 sample.ttfb_ms,
@@ -680,7 +948,55 @@ mod tests {
         let _ = server.join();
         assert!(sample.ok, "unexpected error: {}", sample.error);
         assert_eq!(sample.bytes, cap);
+        assert_eq!(sample.threads, 1);
         assert!(sample.speed_mbps > 0.0);
+    }
+
+    #[test]
+    fn local_multi_thread_speedtest_aggregates_parallel_streams_and_respects_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
+
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    accepted_srv.fetch_add(1, Ordering::Relaxed);
+                    handles.push(thread::spawn(move || {
+                        let mut req_buf = [0u8; 2048];
+                        if let Ok(n) = sock.read(&mut req_buf) {
+                            if req_buf[..n].starts_with(b"CONNECT ") {
+                                let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                                let _ = sock.read(&mut req_buf);
+                            }
+                        }
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let chunk = vec![0x42u8; 32768];
+                        for _ in 0..64 {
+                            if sock.write_all(&chunk).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let cap = 1024 * 1024;
+        let sample = measure_download_speed_multi(&proxy_url, "http://speed.example.com/test", 3, cap, 4);
+        let _ = server.join();
+        assert!(sample.ok, "unexpected error: {}", sample.error);
+        assert_eq!(sample.threads, 4);
+        assert_eq!(sample.bytes, cap);
+        assert!(sample.speed_mbps > 0.0);
+        assert!(accepted.load(Ordering::Relaxed) >= 2, "expected multiple parallel streams");
     }
 
     #[test]

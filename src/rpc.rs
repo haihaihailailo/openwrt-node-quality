@@ -79,12 +79,14 @@ pub fn handle_rpc_list() {
             "region_delay_gap_ms": 50,
             "region_delay_ratio_pct": 180,
             "speedtest_enabled": true,
-            "speedtest_url": "https://speed.cloudflare.com/__down?bytes=26214400",
+            "speedtest_url": "https://speed.cloudflare.com/__down?bytes=104857600",
             "speedtest_top_k": 3,
+            "speedtest_threads": 2,
             "speedtest_max_secs": 3,
-            "speedtest_max_mb": 10,
+            "speedtest_max_mb": 25,
+            "speedtest_manual_threads": 4,
             "speedtest_manual_secs": 5,
-            "speedtest_manual_mb": 25,
+            "speedtest_manual_mb": 200,
             "speed_cache_ttl_hours": 24,
             "weight_purity": 25,
             "weight_delay": 35,
@@ -102,7 +104,8 @@ pub fn handle_rpc_list() {
             "group": "节点选择",
             "node": "",
             "secs": 5,
-            "mb": 25
+            "mb": 200,
+            "threads": 4
         },
         "speedtest_status": {},
         "check_update": {},
@@ -464,11 +467,17 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
     if let Some(v) = args.get("speedtest_top_k").and_then(JsonValue::as_u64) {
         cfg.speedtest_top_k = v as usize;
     }
+    if let Some(v) = args.get("speedtest_threads").and_then(JsonValue::as_u64) {
+        cfg.speedtest_threads = v as usize;
+    }
     if let Some(v) = args.get("speedtest_max_secs").and_then(JsonValue::as_u64) {
         cfg.speedtest_max_secs = v;
     }
     if let Some(v) = args.get("speedtest_max_mb").and_then(JsonValue::as_u64) {
         cfg.speedtest_max_mb = v;
+    }
+    if let Some(v) = args.get("speedtest_manual_threads").and_then(JsonValue::as_u64) {
+        cfg.speedtest_manual_threads = v as usize;
     }
     if let Some(v) = args.get("speedtest_manual_secs").and_then(JsonValue::as_u64) {
         cfg.speedtest_manual_secs = v;
@@ -593,7 +602,12 @@ fn rpc_speedtest(paths: &Paths, args: &JsonValue) -> JsonValue {
         .get("mb")
         .and_then(JsonValue::as_u64)
         .filter(|&v| v > 0)
-        .map(|v| v.clamp(2, 100));
+        .map(|v| v.clamp(2, 1000));
+    let threads = args
+        .get("threads")
+        .and_then(JsonValue::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| (v as usize).clamp(1, 8));
 
     // 通过安全位置参数传递，严禁拼接任何用户字符串进入 shell 命令
     let mut spawn_args: Vec<String> = vec![
@@ -620,6 +634,10 @@ fn rpc_speedtest(paths: &Paths, args: &JsonValue) -> JsonValue {
     if let Some(m) = mb {
         spawn_args.push("--mb".into());
         spawn_args.push(m.to_string());
+    }
+    if let Some(t) = threads {
+        spawn_args.push("--threads".into());
+        spawn_args.push(t.to_string());
     }
 
     match Command::new("/bin/sh")
@@ -740,10 +758,12 @@ mod tests {
             "region_delay_ratio_pct": 200,
             "speedtest_enabled": true,
             "speedtest_top_k": 4,
+            "speedtest_threads": 2,
             "speedtest_max_secs": 4,
-            "speedtest_max_mb": 12,
+            "speedtest_max_mb": 30,
+            "speedtest_manual_threads": 4,
             "speedtest_manual_secs": 6,
-            "speedtest_manual_mb": 30,
+            "speedtest_manual_mb": 250,
             "speed_cache_ttl_hours": 12,
             "weight_purity": 20,
             "weight_delay": 30,
@@ -760,8 +780,11 @@ mod tests {
         assert_eq!(loaded["config"]["region_delay_gap_ms"], json!(60));
         assert_eq!(loaded["config"]["region_delay_ratio_pct"], json!(200));
         assert_eq!(loaded["config"]["speedtest_top_k"], json!(4));
+        assert_eq!(loaded["config"]["speedtest_threads"], json!(2));
         assert_eq!(loaded["config"]["speedtest_max_secs"], json!(4));
-        assert_eq!(loaded["config"]["speedtest_max_mb"], json!(12));
+        assert_eq!(loaded["config"]["speedtest_max_mb"], json!(30));
+        assert_eq!(loaded["config"]["speedtest_manual_threads"], json!(4));
+        assert_eq!(loaded["config"]["speedtest_manual_mb"], json!(250));
         assert_eq!(loaded["config"]["weight_purity"], json!(20));
         assert_eq!(loaded["config"]["weight_delay"], json!(30));
         assert_eq!(loaded["config"]["weight_speed"], json!(50));

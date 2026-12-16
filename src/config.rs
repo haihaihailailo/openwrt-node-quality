@@ -71,8 +71,10 @@ pub struct AppConfig {
     pub speedtest_enabled: bool,
     pub speedtest_url: String,
     pub speedtest_top_k: usize,
+    pub speedtest_threads: usize,
     pub speedtest_max_secs: u64,
     pub speedtest_max_mb: u64,
+    pub speedtest_manual_threads: usize,
     pub speedtest_manual_secs: u64,
     pub speedtest_manual_mb: u64,
     pub speed_cache_ttl_hours: u32,
@@ -106,10 +108,12 @@ impl Default for AppConfig {
             speedtest_enabled: true,
             speedtest_url: crate::speedtest::DEFAULT_SPEEDTEST_URL.to_string(),
             speedtest_top_k: 3,
+            speedtest_threads: 2,
             speedtest_max_secs: 3,
-            speedtest_max_mb: 10,
+            speedtest_max_mb: 25,
+            speedtest_manual_threads: 4,
             speedtest_manual_secs: 5,
-            speedtest_manual_mb: 25,
+            speedtest_manual_mb: 200,
             speed_cache_ttl_hours: 24,
             weight_purity: 25,
             weight_delay: 35,
@@ -156,17 +160,23 @@ impl AppConfig {
         if !(1..=6).contains(&self.speedtest_top_k) {
             return Err("speedtest_top_k 必须在 1-6 之间".into());
         }
+        if !(1..=8).contains(&self.speedtest_threads) {
+            return Err("speedtest_threads 必须在 1-8 之间".into());
+        }
         if !(2..=15).contains(&self.speedtest_max_secs) {
             return Err("speedtest_max_secs 必须在 2-15 之间".into());
         }
-        if !(2..=50).contains(&self.speedtest_max_mb) {
-            return Err("speedtest_max_mb 必须在 2-50 之间".into());
+        if !(2..=200).contains(&self.speedtest_max_mb) {
+            return Err("speedtest_max_mb 必须在 2-200 之间".into());
+        }
+        if !(1..=8).contains(&self.speedtest_manual_threads) {
+            return Err("speedtest_manual_threads 必须在 1-8 之间".into());
         }
         if !(2..=15).contains(&self.speedtest_manual_secs) {
             return Err("speedtest_manual_secs 必须在 2-15 之间".into());
         }
-        if !(5..=100).contains(&self.speedtest_manual_mb) {
-            return Err("speedtest_manual_mb 必须在 5-100 之间".into());
+        if !(5..=1000).contains(&self.speedtest_manual_mb) {
+            return Err("speedtest_manual_mb 必须在 5-1000 之间".into());
         }
         if !(1..=168).contains(&self.speed_cache_ttl_hours) {
             return Err("speed_cache_ttl_hours 必须在 1-168 之间".into());
@@ -405,8 +415,11 @@ mod tests {
         assert_eq!(cfg.region_delay_ratio_pct, 180);
         assert!(cfg.speedtest_enabled);
         assert_eq!(cfg.speedtest_top_k, 3);
+        assert_eq!(cfg.speedtest_threads, 2);
         assert_eq!(cfg.speedtest_max_secs, 3);
-        assert_eq!(cfg.speedtest_max_mb, 10);
+        assert_eq!(cfg.speedtest_max_mb, 25);
+        assert_eq!(cfg.speedtest_manual_threads, 4);
+        assert_eq!(cfg.speedtest_manual_mb, 200);
         assert_eq!(cfg.weight_purity, 25);
         assert_eq!(cfg.weight_delay, 35);
         assert_eq!(cfg.weight_speed, 40);
@@ -469,6 +482,14 @@ mod tests {
 
         cfg = AppConfig::default();
         cfg.speedtest_top_k = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.speedtest_threads = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.speedtest_manual_threads = 9;
         assert!(cfg.validate().is_err());
     }
 

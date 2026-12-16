@@ -14,7 +14,7 @@ use crate::sandbox::{
     SandboxInstance,
 };
 use crate::speedtest::{
-    load_speed_cache, measure_download_speed, save_speed_cache, speed_cache_key, SpeedSample,
+    load_speed_cache, measure_download_speed_multi, save_speed_cache, speed_cache_key, SpeedSample,
 };
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
@@ -768,60 +768,30 @@ fn run_with_client(
             state.total = to_speedtest.len();
             write_state(paths, state);
 
-            let sp_idx = AtomicUsize::new(0);
-            let sp_results: Mutex<Vec<(String, SpeedSample)>> = Mutex::new(Vec::new());
-            let state_lock3 = Mutex::new(state.clone());
+            // 决赛圈测速采用单槽串行 + 节点内多线程流，确保每个候选节点独占 WAN 带宽，彻底消除多节点同时拉流互相抢带宽的偏差
+            let sp_slot = &slots[0];
+            let proxy_url = client.build_proxy_url(sp_slot.port);
             let max_secs = cfg.speedtest_max_secs;
             let max_bytes = cfg.speedtest_max_mb * 1024 * 1024;
+            let sp_threads = cfg.speedtest_threads.clamp(1, 8);
             let sp_url = cfg.speedtest_url.as_str();
 
-            std::thread::scope(|s| {
-                for slot in slots.iter().take(worker_count) {
-                    let c = client;
-                    let items = &to_speedtest;
-                    let idx_ref = &sp_idx;
-                    let res_mtx = &sp_results;
-                    let st_mtx = &state_lock3;
-                    let slot_cloned = slot.clone();
-                    s.spawn(move || {
-                        let proxy_url = c.build_proxy_url(slot_cloned.port);
-                        let Ok(agent) = build_proxied_agent(&proxy_url, max_secs + 6) else {
-                            return;
-                        };
-                        loop {
-                            let i = idx_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= items.len() {
-                                break;
-                            }
-                            let nm = &items[i];
-                            let sample = if c.switch_group(&slot_cloned.group_name, nm) {
-                                measure_download_speed(&agent, sp_url, max_secs, max_bytes)
-                            } else {
-                                SpeedSample {
-                                    checked_at: now_unix(),
-                                    ok: false,
-                                    error: "隔离槽切换节点失败".into(),
-                                    ..Default::default()
-                                }
-                            };
-                            if let Ok(mut g) = res_mtx.lock() {
-                                g.push((nm.clone(), sample));
-                            }
-                            if let Ok(mut st) = st_mtx.lock() {
-                                st.done += 1;
-                                write_state(paths, &st);
-                            }
-                        }
-                    });
-                }
-            });
-
-            *state = state_lock3.into_inner().unwrap_or_else(|_| state.clone());
             let mut ok_cnt = 0usize;
-            for (nm, sample) in sp_results.into_inner().unwrap_or_default() {
+            for nm in &to_speedtest {
+                let sample = if client.switch_group(&sp_slot.group_name, nm) {
+                    measure_download_speed_multi(&proxy_url, sp_url, max_secs, max_bytes, sp_threads)
+                } else {
+                    SpeedSample {
+                        threads: sp_threads,
+                        checked_at: now_unix(),
+                        ok: false,
+                        error: "隔离槽切换节点失败".into(),
+                        ..Default::default()
+                    }
+                };
                 speed_stats.speed_tested += 1;
                 speed_stats.speed_bytes = speed_stats.speed_bytes.saturating_add(sample.bytes);
-                if let Some(pr) = probes.get_mut(&nm) {
+                if let Some(pr) = probes.get_mut(nm) {
                     pr.speed_tested = true;
                     if sample.ok {
                         ok_cnt += 1;
@@ -833,19 +803,22 @@ fn run_with_client(
                     }
                 }
                 if sample.ok {
-                    speed_cache.insert(speed_cache_key(profile, &nm), sample);
+                    speed_cache.insert(speed_cache_key(profile, nm), sample);
                 }
+                state.done += 1;
+                write_state(paths, state);
             }
             if let Err(e) = save_speed_cache(paths, &mut speed_cache) {
                 log(&format!("SPEED_CACHE_WARN: profile={profile} err={e}"));
             }
             log(&format!(
-                "PHASE3_SPEED: profile={} finalists={} cached={} tested={} ok={} bytes={} elapsed={}ms",
+                "PHASE3_SPEED: profile={} finalists={} cached={} tested={} ok={} threads={} bytes={} elapsed={}ms",
                 profile,
                 finalists.len(),
                 speed_stats.speed_cache_hits,
                 speed_stats.speed_tested,
                 ok_cnt,
+                sp_threads,
                 speed_stats.speed_bytes,
                 t0.elapsed().as_millis()
             ));

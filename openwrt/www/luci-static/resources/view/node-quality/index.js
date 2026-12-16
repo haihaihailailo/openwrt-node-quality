@@ -37,8 +37,8 @@ var callSetConfig = rpc.declare({
 		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
 		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
 		'delay_penalty_ms', 'region_strategy', 'region_delay_gap_ms', 'region_delay_ratio_pct',
-		'speedtest_enabled', 'speedtest_url', 'speedtest_top_k',
-		'speedtest_max_secs', 'speedtest_max_mb', 'speedtest_manual_secs', 'speedtest_manual_mb',
+		'speedtest_enabled', 'speedtest_url', 'speedtest_top_k', 'speedtest_threads',
+		'speedtest_max_secs', 'speedtest_max_mb', 'speedtest_manual_threads', 'speedtest_manual_secs', 'speedtest_manual_mb',
 		'speed_cache_ttl_hours', 'weight_purity', 'weight_delay', 'weight_speed',
 		'sticky_score_margin', 'speed_min_mbps',
 		'concurrency', 'min_valid_percent', 'auto_reload',
@@ -49,7 +49,7 @@ var callSetConfig = rpc.declare({
 var callSpeedtest = rpc.declare({
 	object: 'luci.node-quality',
 	method: 'speedtest',
-	params: [ 'group', 'node', 'secs', 'mb' ]
+	params: [ 'group', 'node', 'secs', 'mb', 'threads' ]
 });
 
 var callSpeedtestStatus = rpc.declare({
@@ -335,9 +335,10 @@ return view.extend({
 			var mbs = (mbps / 8).toFixed(1);
 			var usedMb = ((sp.result.bytes || 0) / 1048576).toFixed(1);
 			var ttfb = sp.result.ttfb_ms != null ? (sp.result.ttfb_ms + ' ms') : '-';
+			var thTxt = sp.result.threads ? (sp.result.threads + ' 线程 · ') : '';
 			return {
 				type: 'ok',
-				text: '测速完成：' + label + ' · ' + mbps.toFixed(1) + ' Mbps (' + mbs + ' MB/s) · TTFB ' + ttfb + ' · 消耗 ' + usedMb + ' MB'
+				text: '测速完成：' + label + ' · ' + thTxt + mbps.toFixed(1) + ' Mbps (' + mbs + ' MB/s) · TTFB ' + ttfb + ' · 消耗 ' + usedMb + ' MB'
 			};
 		}
 		return {
@@ -353,7 +354,7 @@ return view.extend({
 		var label = node ? ('节点「' + node + '」') : ('策略组「' + (group || '节点选择') + '」当前出口');
 		this.state.feedback = { type: 'info', text: '正在启动' + label + '测速（隔离探测槽执行，不影响当前上网）...' };
 		this.renderBanner();
-		callSpeedtest(node ? '' : (group || '节点选择'), node, 0, 0).then(function(res) {
+		callSpeedtest(node ? '' : (group || '节点选择'), node, 0, 0, 0).then(function(res) {
 			if (res && res.ok && res.started) {
 				self.state.wasSpeedtesting = true;
 				self.state.speedtest = {
@@ -505,7 +506,7 @@ return view.extend({
 			'每日定时：' + (st.cron || '-'),
 			'IP 缓存：' + (st.cache_entries || 0) + ' 条',
 			'速度缓存：' + (st.speed_cache_entries || 0) + ' 条',
-			'v' + (st.version || '1.4.0')
+			'v' + (st.version || '1.4.1')
 		];
 
 		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
@@ -1225,9 +1226,9 @@ return view.extend({
 			delay_penalty_ms: 1500, region_strategy: 'weighted_fallback',
 			region_delay_gap_ms: 50, region_delay_ratio_pct: 180,
 			speedtest_enabled: true,
-			speedtest_url: 'https://speed.cloudflare.com/__down?bytes=26214400',
-			speedtest_top_k: 3, speedtest_max_secs: 3, speedtest_max_mb: 10,
-			speedtest_manual_secs: 5, speedtest_manual_mb: 25,
+			speedtest_url: 'https://speed.cloudflare.com/__down?bytes=104857600',
+			speedtest_top_k: 3, speedtest_threads: 2, speedtest_max_secs: 3, speedtest_max_mb: 25,
+			speedtest_manual_threads: 4, speedtest_manual_secs: 5, speedtest_manual_mb: 200,
 			speed_cache_ttl_hours: 24,
 			weight_purity: 25, weight_delay: 35, weight_speed: 40,
 			sticky_score_margin: 5, speed_min_mbps: 15,
@@ -1275,6 +1276,7 @@ return view.extend({
 			if (refs.region_delay_ratio_pct) refs.region_delay_ratio_pct.disabled = !isBal;
 			var spOn = refs.speedtest_enabled ? !!refs.speedtest_enabled.checked : true;
 			if (refs.speedtest_top_k) refs.speedtest_top_k.disabled = !spOn;
+			if (refs.speedtest_threads) refs.speedtest_threads.disabled = !spOn;
 			if (refs.speedtest_max_secs) refs.speedtest_max_secs.disabled = !spOn;
 			if (refs.speedtest_max_mb) refs.speedtest_max_mb.disabled = !spOn;
 		}
@@ -1298,12 +1300,14 @@ return view.extend({
 		var ratioField = numField('region_delay_ratio_pct', '均衡降档延迟倍率 (%, 110-500)', 110, 500, curRatio);
 
 		var spEnabledField = checkField('speedtest_enabled', '启用巡检决赛圈自动限流测速', syncConditionalFields);
-		var spUrlField = textField('speedtest_url', '测速下载 URL（仅公网 http/https）', 'https://speed.cloudflare.com/__down?bytes=26214400', 'https://speed.cloudflare.com/__down?bytes=26214400');
+		var spUrlField = textField('speedtest_url', '测速下载 URL（仅公网 http/https）', 'https://speed.cloudflare.com/__down?bytes=104857600', 'https://speed.cloudflare.com/__down?bytes=104857600');
 		var spTopKField = numField('speedtest_top_k', '每地区决赛圈测速数量 Top-K (1-6)', 1, 6, 3);
+		var spThreadsField = numField('speedtest_threads', '巡检测速并发连接数 (1-8)', 1, 8, 2);
 		var spMaxSecsField = numField('speedtest_max_secs', '巡检单节点测速限时 (秒, 2-15)', 2, 15, 3);
-		var spMaxMbField = numField('speedtest_max_mb', '巡检单节点流量上限 (MB, 2-50)', 2, 50, 10);
+		var spMaxMbField = numField('speedtest_max_mb', '巡检单节点流量上限 (MB, 2-200)', 2, 200, 25);
+		var spManThreadsField = numField('speedtest_manual_threads', '手动测速并发连接数 (1-8)', 1, 8, 4);
 		var spManSecsField = numField('speedtest_manual_secs', '手动测速限时 (秒, 2-15)', 2, 15, 5);
-		var spManMbField = numField('speedtest_manual_mb', '手动测速流量上限 (MB, 5-100)', 5, 100, 25);
+		var spManMbField = numField('speedtest_manual_mb', '手动测速流量上限 (MB, 5-1000)', 5, 1000, 200);
 		var spTtlField = numField('speed_cache_ttl_hours', '速度缓存有效期 (小时, 1-168)', 1, 168, 24);
 		var wPurityField = numField('weight_purity', '纯净度权重 (0-100)', 0, 100, 25);
 		var wDelayField = numField('weight_delay', '延迟权重 (0-100)', 0, 100, 35);
@@ -1332,8 +1336,10 @@ return view.extend({
 					speedtest_enabled: !!refs.speedtest_enabled.checked,
 					speedtest_url: String(refs.speedtest_url.value || '').trim(),
 					speedtest_top_k: parseInt(refs.speedtest_top_k.value, 10),
+					speedtest_threads: parseInt(refs.speedtest_threads.value, 10),
 					speedtest_max_secs: parseInt(refs.speedtest_max_secs.value, 10),
 					speedtest_max_mb: parseInt(refs.speedtest_max_mb.value, 10),
+					speedtest_manual_threads: parseInt(refs.speedtest_manual_threads.value, 10),
 					speedtest_manual_secs: parseInt(refs.speedtest_manual_secs.value, 10),
 					speedtest_manual_mb: parseInt(refs.speedtest_manual_mb.value, 10),
 					speed_cache_ttl_hours: parseInt(refs.speed_cache_ttl_hours.value, 10),
@@ -1354,8 +1360,8 @@ return view.extend({
 					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
 					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
 					payload.delay_penalty_ms, payload.region_strategy, payload.region_delay_gap_ms, payload.region_delay_ratio_pct,
-					payload.speedtest_enabled, payload.speedtest_url, payload.speedtest_top_k,
-					payload.speedtest_max_secs, payload.speedtest_max_mb, payload.speedtest_manual_secs, payload.speedtest_manual_mb,
+					payload.speedtest_enabled, payload.speedtest_url, payload.speedtest_top_k, payload.speedtest_threads,
+					payload.speedtest_max_secs, payload.speedtest_max_mb, payload.speedtest_manual_threads, payload.speedtest_manual_secs, payload.speedtest_manual_mb,
 					payload.speed_cache_ttl_hours, payload.weight_purity, payload.weight_delay, payload.weight_speed,
 					payload.sticky_score_margin, payload.speed_min_mbps,
 					payload.concurrency, payload.min_valid_percent, payload.auto_reload,
@@ -1413,8 +1419,10 @@ return view.extend({
 				spEnabledField,
 				spUrlField,
 				spTopKField,
+				spThreadsField,
 				spMaxSecsField,
 				spMaxMbField,
+				spManThreadsField,
 				spManSecsField,
 				spManMbField,
 				spTtlField,
