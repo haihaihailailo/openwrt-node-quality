@@ -689,8 +689,24 @@ pub fn select_speedtest_finalists(
         {
             push_unique(prev_ai.clone());
         }
-        for s in scored.into_iter().filter(|s| s.rank == best_rank).take(2) {
-            push_unique(s.name);
+        for s in scored.iter().filter(|s| s.rank == best_rank).take(2) {
+            push_unique(s.name.clone());
+        }
+        // 当 AI 最高档为 T1/T2 时，去重补充同区最快 1 个干净节点（rank <= 3），确保低速降档时有公平的实测替补
+        if best_rank < 3 {
+            if let Some(clean_fast) = scored
+                .iter()
+                .filter(|s| s.rank <= 3)
+                .min_by(|a, b| {
+                    a.delay
+                        .unwrap_or(99999)
+                        .cmp(&b.delay.unwrap_or(99999))
+                        .then_with(|| a.rank.cmp(&b.rank))
+                        .then_with(|| a.name.cmp(&b.name))
+                })
+            {
+                push_unique(clean_fast.name.clone());
+            }
         }
     }
 
@@ -931,9 +947,36 @@ pub fn build_order_document(
             s.composite_score = compute_composite_score(s, best_ai_delay, policy);
         }
 
-        // AI 组排序：1) 8 档纯净度 rank 绝对优先；2) 同档内剔除实测断流/严重卡顿 (<5Mbps) 垫底；
-        // 3) 同档内综合分降序（融合实测速度 + AI 延迟）；4) 延迟升序 + 名称
+        let min_speed = f64::from(policy.speed_min_mbps);
         let is_stalled = |s: &ScoredNode| s.speed_tested && s.speed_mbps.unwrap_or(0.0) < 5.0;
+        let is_slow = |s: &ScoredNode| s.speed_tested && s.speed_mbps.unwrap_or(0.0) < min_speed;
+
+        // AI 组低速自动降档保护（仅影响 AI 组有效排序，不改变 summary 中真实 IP 纯净度档位）：
+        // - 实测 < 5 Mbps 或测速失败：降 2 档；实测 < speed_min_mbps：降 1 档
+        // - 安全底线：原本干净的节点 (T1/T2/T3) 最高只降至 rank=3 (T3 干净机房同级)，绝不降到 T4a/T4b/T4c 脏 IP 之下
+        for s in &mut scored {
+            if s.rank >= 7 || !s.speed_tested {
+                continue;
+            }
+            let drop_steps: u8 = if is_stalled(s) {
+                2
+            } else if is_slow(s) {
+                1
+            } else {
+                0
+            };
+            if drop_steps > 0 {
+                let floor_rank = if s.rank <= 3 { 3 } else { 6 };
+                let new_rank = s.rank.saturating_add(drop_steps).min(floor_rank);
+                if new_rank > s.rank {
+                    s.rank = new_rank;
+                    s.tier = tier_name(new_rank).to_string();
+                }
+            }
+        }
+
+        // AI 组排序：1) 经低速保护后的有效纯净度 rank 优先；2) 同档内剔除实测断流 (<5Mbps) 垫底；
+        // 3) 同档内综合分降序（融合实测速度 + AI 延迟）；4) 延迟升序 + 名称
         scored.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
@@ -951,7 +994,7 @@ pub fn build_order_document(
         if let Some(of) = old_first {
             if let Some(pos) = scored
                 .iter()
-                .position(|s| s.name == of && s.rank == best_rank && !is_stalled(s))
+                .position(|s| s.name == of && s.rank == best_rank && !is_slow(s))
             {
                 if pos > 0 {
                     let item = scored.remove(pos);
@@ -1515,5 +1558,34 @@ mod tests {
         let doc2 = build_order_document("test", "t2".into(), &nodes, &p2, &cache, Some(&doc1), ScoringPolicy::default(), 10, 3, 0, 0, SpeedRunStats::default());
         assert_eq!(doc2.ai["美国-AI-自动"][0], "US-T1-A");
         assert_ne!(doc1.fingerprint, doc2.fingerprint);
+    }
+
+    #[test]
+    fn ai_group_demotes_slow_t2_to_clean_t3_but_never_below_dirty_t4() {
+        let mut cache = HashMap::new();
+        cache.insert("9.9.9.1".into(), mk_q("9.9.9.1", "business", false, false, false, false)); // T2 clean
+        cache.insert("9.9.9.2".into(), mk_q("9.9.9.2", "hosting", false, false, false, false)); // T3 clean
+        cache.insert("9.9.9.3".into(), mk_q("9.9.9.3", "hosting", false, false, false, true)); // T4c abuser
+
+        let nodes_with_t3 = vec![
+            DiscoveredNode { region: "美国".into(), manual_group: "美国节点".into(), auto_group: "美国-自动".into(), ai_group: Some("美国-AI-自动".into()), name: "US-T2-Slow".into() },
+            DiscoveredNode { region: "美国".into(), manual_group: "美国节点".into(), auto_group: "美国-自动".into(), ai_group: Some("美国-AI-自动".into()), name: "US-T3-Clean-Fast".into() },
+            DiscoveredNode { region: "美国".into(), manual_group: "美国节点".into(), auto_group: "美国-自动".into(), ai_group: Some("美国-AI-自动".into()), name: "US-T4c-Dirty-Fast".into() },
+        ];
+
+        let mut probes = HashMap::new();
+        probes.insert("US-T2-Slow".into(), ProbeResult { name: "US-T2-Slow".into(), ip: Some("9.9.9.1".into()), delay: Some(210), ai_delay: Some(1100), speed_mbps: Some(5.3), speed_tested: true, ..Default::default() });
+        probes.insert("US-T3-Clean-Fast".into(), ProbeResult { name: "US-T3-Clean-Fast".into(), ip: Some("9.9.9.2".into()), delay: Some(176), ai_delay: Some(390), speed_mbps: Some(171.0), speed_tested: true, ..Default::default() });
+        probes.insert("US-T4c-Dirty-Fast".into(), ProbeResult { name: "US-T4c-Dirty-Fast".into(), ip: Some("9.9.9.3".into()), delay: Some(170), ai_delay: Some(360), speed_mbps: Some(210.0), speed_tested: true, ..Default::default() });
+
+        let doc1 = build_order_document("test", "t1".into(), &nodes_with_t3, &probes, &cache, None, ScoringPolicy::default(), 10, 0, 3, 0, SpeedRunStats::default());
+        assert_eq!(doc1.ai["美国-AI-自动"], vec!["US-T3-Clean-Fast", "US-T2-Slow", "US-T4c-Dirty-Fast"]);
+        // 明细表 summary 仍保留真实 IP 纯净度 T2，不伪造
+        assert_eq!(doc1.summary.iter().find(|r| r.name == "US-T2-Slow").unwrap().tier, "T2");
+
+        // 无 T3 clean 时，低速 T2 绝不降到 T4c 脏 IP 之下，守住 AI 账号纯净度底线
+        let nodes_no_t3 = vec![nodes_with_t3[0].clone(), nodes_with_t3[2].clone()];
+        let doc2 = build_order_document("test", "t2".into(), &nodes_no_t3, &probes, &cache, None, ScoringPolicy::default(), 10, 0, 2, 0, SpeedRunStats::default());
+        assert_eq!(doc2.ai["美国-AI-自动"], vec!["US-T2-Slow", "US-T4c-Dirty-Fast"]);
     }
 }

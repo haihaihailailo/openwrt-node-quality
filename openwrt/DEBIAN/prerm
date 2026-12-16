@@ -1,8 +1,8 @@
 #!/bin/sh
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 
-# 仅在卸载时清理钩子与定时任务，升级保留现状
-if [ "${1:-remove}" = "remove" ]; then
+# 仅在明确卸载（remove）时清理钩子与定时任务，升级（upgrade/无参覆盖）保留自定义编排顺序
+if [ "${1:-}" = "remove" ]; then
   OV="/etc/openclash/custom/openclash_custom_overwrite.sh"
   if [ -f "$OV" ]; then
     TMP_OV="${OV}.nq.$$"

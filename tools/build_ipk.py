@@ -148,7 +148,7 @@ def main() -> int:
         f"Section: luci\n"
         f"Architecture: {PKG_ARCH}\n"
         f"Installed-Size: {installed_size}\n"
-        f"Description: OpenClash node IP purity and dynamic tier optimizer with LuCI UI.\n"
+        f"Description: OpenClash node IP purity, multi-thread speedtest and 3D weighted fallback optimizer with LuCI UI.\n"
     ).encode("utf-8")
 
     ctrl_entries: list[tuple[str, bytes, int]] = [("control", control_text, 0o644)]

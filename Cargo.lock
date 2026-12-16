@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "node-quality"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "rustls",
  "rustls-rustcrypto",

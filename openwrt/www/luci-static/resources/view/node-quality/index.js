@@ -506,7 +506,7 @@ return view.extend({
 			'每日定时：' + (st.cron || '-'),
 			'IP 缓存：' + (st.cache_entries || 0) + ' 条',
 			'速度缓存：' + (st.speed_cache_entries || 0) + ' 条',
-			'v' + (st.version || '1.4.2')
+			'v' + (st.version || '1.4.3')
 		];
 
 		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
@@ -1413,7 +1413,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'nq-section-title' }, [
 				E('span', {}, '下载测速与三维综合权重'),
-				E('small', {}, '三项权重自动按比例归一化，AI 组仍坚守 8 档纯净度第一')
+				E('small', {}, '三项权重自动按比例归一化；AI 组坚守纯净度第一，低速干净节点仅向高速干净节点让位')
 			]),
 			E('div', { 'class': 'nq-form-grid' }, [
 				spEnabledField,
