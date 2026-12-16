@@ -5,13 +5,16 @@ use crate::config::{
 use crate::hook::load_order;
 use crate::mihomo::{active_profile_from_uci, MihomoClient, ProbeSlot};
 use crate::model::{
-    build_order_document, DiscoveredNode, IpQuality, OrderDocument, ProbeResult, RunState,
-    ScoringPolicy,
+    build_order_document, select_speedtest_finalists, DiscoveredNode, IpQuality, OrderDocument,
+    ProbeResult, RunState, ScoringPolicy, SpeedRunStats,
 };
 use crate::quality::{build_proxied_agent, probe_exit_ip, query_ip_quality_multi_source};
 use crate::sandbox::{
     discover_available_profiles, resolve_profile_config_path, validate_profile_name,
     SandboxInstance,
+};
+use crate::speedtest::{
+    load_speed_cache, measure_download_speed, save_speed_cache, speed_cache_key, SpeedSample,
 };
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
@@ -545,6 +548,7 @@ fn run_with_client(
                         aso: exit.as_ref().map(|e| e.aso.clone()).unwrap_or_default(),
                         delay,
                         ai_delay,
+                        ..Default::default()
                     };
                     if let Ok(mut g) = pmap.lock() {
                         g.insert(name.clone(), pr);
@@ -561,7 +565,7 @@ fn run_with_client(
     });
 
     *state = state_lock.into_inner().unwrap_or_else(|_| state.clone());
-    let probes = probes_map.into_inner().unwrap_or_default();
+    let mut probes = probes_map.into_inner().unwrap_or_default();
 
     // 整理唯一出口 IP -> 代表节点，以及备用健康节点列表
     let mut ip_to_node: Vec<(String, String)> = Vec::new();
@@ -703,18 +707,164 @@ fn run_with_client(
         t0.elapsed().as_millis()
     ));
 
-    // Phase 4: 评分、有效率保底、AI 粘性防震荡指纹
-    state.stage = "scoring".into();
-    write_state(paths, state);
-
+    // Phase 3.5: 决赛圈 Top-K 限流下载测速（4 槽并发、流式时间/字节双封顶 + 速度缓存复用）
     let prev_order: Option<OrderDocument> = load_order(paths, profile);
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
     let policy = ScoringPolicy {
         delay_penalty_ms: cfg.delay_penalty_ms,
         region_strategy: cfg.region_strategy,
         region_delay_gap_ms: cfg.region_delay_gap_ms,
         region_delay_ratio_pct: cfg.region_delay_ratio_pct,
+        weight_purity: cfg.weight_purity,
+        weight_delay: cfg.weight_delay,
+        weight_speed: cfg.weight_speed,
+        sticky_score_margin: cfg.sticky_score_margin,
+        speed_min_mbps: cfg.speed_min_mbps,
+        speedtest_enabled: cfg.speedtest_enabled,
+        speedtest_top_k: cfg.speedtest_top_k,
     };
+
+    let mut speed_stats = SpeedRunStats::default();
+    let speed_now = now_unix();
+    let mut speed_cache = load_speed_cache(paths, cfg, speed_now);
+    let speed_ttl = cfg.speed_cache_ttl_secs();
+
+    // 非强制刷新时，先为所有持有未过期速度缓存的节点（含此前手动测速结果）回填历史实测速度
+    if !opts.force_refresh {
+        for (nm, pr) in probes.iter_mut() {
+            let key = speed_cache_key(profile, nm);
+            if let Some(sample) = speed_cache.get(&key) {
+                if sample.ok && speed_now.saturating_sub(sample.checked_at) < speed_ttl {
+                    pr.speed_mbps = Some(sample.speed_mbps);
+                    pr.speed_ttfb_ms = Some(sample.ttfb_ms);
+                    pr.speed_tested = true;
+                }
+            }
+        }
+    }
+
+    if cfg.speedtest_enabled {
+        let finalists =
+            select_speedtest_finalists(nodes, &probes, &cache, prev_order.as_ref(), policy);
+        let mut to_speedtest: Vec<String> = Vec::new();
+        for nm in &finalists {
+            let key = speed_cache_key(profile, nm);
+            let hit = if opts.force_refresh {
+                false
+            } else if let Some(sample) = speed_cache.get(&key) {
+                sample.ok && speed_now.saturating_sub(sample.checked_at) < speed_ttl
+            } else {
+                false
+            };
+            if hit {
+                speed_stats.speed_cache_hits += 1;
+            } else {
+                to_speedtest.push(nm.clone());
+            }
+        }
+
+        if !to_speedtest.is_empty() {
+            state.stage = "speedtest".into();
+            state.done = 0;
+            state.total = to_speedtest.len();
+            write_state(paths, state);
+
+            let sp_idx = AtomicUsize::new(0);
+            let sp_results: Mutex<Vec<(String, SpeedSample)>> = Mutex::new(Vec::new());
+            let state_lock3 = Mutex::new(state.clone());
+            let max_secs = cfg.speedtest_max_secs;
+            let max_bytes = cfg.speedtest_max_mb * 1024 * 1024;
+            let sp_url = cfg.speedtest_url.as_str();
+
+            std::thread::scope(|s| {
+                for slot in slots.iter().take(worker_count) {
+                    let c = client;
+                    let items = &to_speedtest;
+                    let idx_ref = &sp_idx;
+                    let res_mtx = &sp_results;
+                    let st_mtx = &state_lock3;
+                    let slot_cloned = slot.clone();
+                    s.spawn(move || {
+                        let proxy_url = c.build_proxy_url(slot_cloned.port);
+                        let Ok(agent) = build_proxied_agent(&proxy_url, max_secs + 6) else {
+                            return;
+                        };
+                        loop {
+                            let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= items.len() {
+                                break;
+                            }
+                            let nm = &items[i];
+                            let sample = if c.switch_group(&slot_cloned.group_name, nm) {
+                                measure_download_speed(&agent, sp_url, max_secs, max_bytes)
+                            } else {
+                                SpeedSample {
+                                    checked_at: now_unix(),
+                                    ok: false,
+                                    error: "隔离槽切换节点失败".into(),
+                                    ..Default::default()
+                                }
+                            };
+                            if let Ok(mut g) = res_mtx.lock() {
+                                g.push((nm.clone(), sample));
+                            }
+                            if let Ok(mut st) = st_mtx.lock() {
+                                st.done += 1;
+                                write_state(paths, &st);
+                            }
+                        }
+                    });
+                }
+            });
+
+            *state = state_lock3.into_inner().unwrap_or_else(|_| state.clone());
+            let mut ok_cnt = 0usize;
+            for (nm, sample) in sp_results.into_inner().unwrap_or_default() {
+                speed_stats.speed_tested += 1;
+                speed_stats.speed_bytes = speed_stats.speed_bytes.saturating_add(sample.bytes);
+                if let Some(pr) = probes.get_mut(&nm) {
+                    pr.speed_tested = true;
+                    if sample.ok {
+                        ok_cnt += 1;
+                        pr.speed_mbps = Some(sample.speed_mbps);
+                        pr.speed_ttfb_ms = Some(sample.ttfb_ms);
+                    } else {
+                        pr.speed_mbps = None;
+                        pr.speed_ttfb_ms = None;
+                    }
+                }
+                if sample.ok {
+                    speed_cache.insert(speed_cache_key(profile, &nm), sample);
+                }
+            }
+            if let Err(e) = save_speed_cache(paths, &mut speed_cache) {
+                log(&format!("SPEED_CACHE_WARN: profile={profile} err={e}"));
+            }
+            log(&format!(
+                "PHASE3_SPEED: profile={} finalists={} cached={} tested={} ok={} bytes={} elapsed={}ms",
+                profile,
+                finalists.len(),
+                speed_stats.speed_cache_hits,
+                speed_stats.speed_tested,
+                ok_cnt,
+                speed_stats.speed_bytes,
+                t0.elapsed().as_millis()
+            ));
+        } else if !finalists.is_empty() {
+            log(&format!(
+                "PHASE3_SPEED: profile={} finalists={} cached={} tested=0 bytes=0 elapsed={}ms",
+                profile,
+                finalists.len(),
+                speed_stats.speed_cache_hits,
+                t0.elapsed().as_millis()
+            ));
+        }
+    }
+
+    // Phase 4: 三维综合评分、有效率保底、冠军防震荡粘性与指纹比对
+    state.stage = "scoring".into();
+    write_state(paths, state);
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
     let new_order = build_order_document(
         profile,
         format_timestamp_local(),
@@ -727,6 +877,7 @@ fn run_with_client(
         cache_hits,
         queried,
         api_fail,
+        speed_stats,
     );
 
     let valid_q = new_order.stats.valid_quality;

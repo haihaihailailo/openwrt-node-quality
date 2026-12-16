@@ -114,6 +114,61 @@
 	border-color: var(--nq-accent-hover);
 }
 
+.nq-btn-xs {
+	padding: 2px 8px;
+	font-size: 11.5px;
+	border-radius: 4px;
+}
+
+.nq-speed-ctrl {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.nq-speed-sel {
+	max-width: 210px;
+	padding: 5px 8px;
+	font-size: 12.5px;
+}
+
+.nq-speed-fast { color: var(--nq-t1-fg); font-weight: 600; }
+.nq-speed-warn { color: var(--nq-t4a-fg); font-weight: 600; }
+.nq-speed-slow { color: var(--nq-t4c-fg); font-weight: 700; }
+
+.nq-score-val {
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+}
+
+.nq-row-metrics {
+	margin-left: auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	color: var(--nq-muted);
+	font-size: 11.5px;
+}
+
+.nq-section-title {
+	margin: 16px 0 10px 0;
+	padding-top: 12px;
+	border-top: 1px solid var(--nq-border);
+	font-size: 13px;
+	font-weight: 700;
+	color: var(--nq-text);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.nq-section-title small {
+	font-weight: 400;
+	font-size: 11.5px;
+	color: var(--nq-muted);
+}
+
 .nq-banner {
 	padding: 10px 14px;
 	border-radius: 8px;

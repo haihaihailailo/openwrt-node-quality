@@ -97,22 +97,36 @@ fn group_refs_hidden_quality_tier(gm: &Mapping) -> bool {
         })
 }
 
+fn group_managed_as_quality_fallback(gm: &Mapping) -> bool {
+    group_refs_hidden_quality_tier(gm)
+        || (str_val(gm, "type") == Some("fallback") && gm.get(s_key("include-all")).is_none())
+}
+
 fn restore_flat_url_test_if_tiered(
     gm: &mut Mapping,
     order: Option<&OrderDocument>,
     gname: &str,
     node_set: &HashSet<String>,
 ) {
-    if !group_refs_hidden_quality_tier(gm) {
+    if !group_managed_as_quality_fallback(gm) {
         return;
     }
     let mut flat: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(tiers_raw) = order.and_then(|o| o.regions.get(gname)) {
-        for td in tiers_raw {
-            for n in &td.nodes {
-                if node_set.contains(n) && seen.insert(n.clone()) {
-                    flat.push(Value::String(n.clone()));
+    if let Some(ordered) = order.and_then(|o| o.region_orders.get(gname)) {
+        for n in ordered {
+            if node_set.contains(n) && seen.insert(n.clone()) {
+                flat.push(Value::String(n.clone()));
+            }
+        }
+    }
+    if flat.is_empty() {
+        if let Some(tiers_raw) = order.and_then(|o| o.regions.get(gname)) {
+            for td in tiers_raw {
+                for n in &td.nodes {
+                    if node_set.contains(n) && seen.insert(n.clone()) {
+                        flat.push(Value::String(n.clone()));
+                    }
                 }
             }
         }
@@ -247,6 +261,42 @@ pub fn apply_quality_value(
             } else if REGION_AUTO_GROUPS.contains(&gname.as_str()) {
                 if region_strategy == RegionStrategy::LatencyFirst {
                     restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                    continue;
+                }
+                if region_strategy == RegionStrategy::WeightedFallback {
+                    let mut seen = HashSet::new();
+                    let mut valid: Vec<Value> = Vec::new();
+                    if let Some(ordered) = order.and_then(|o| o.region_orders.get(&gname)) {
+                        for n in ordered {
+                            if node_set.contains(n) && seen.insert(n.clone()) {
+                                valid.push(Value::String(n.clone()));
+                            }
+                        }
+                    }
+                    // 平滑兼容：刚升级 v1.4.0 且尚未重新巡检时，旧 order 文件若仅有 regions 也可先展开
+                    if valid.is_empty() {
+                        if let Some(tiers_raw) = order.and_then(|o| o.regions.get(&gname)) {
+                            for td in tiers_raw {
+                                for n in &td.nodes {
+                                    if node_set.contains(n) && seen.insert(n.clone()) {
+                                        valid.push(Value::String(n.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !valid.is_empty() {
+                        gm.insert(s_key("type"), Value::String("fallback".into()));
+                        gm.remove(s_key("tolerance"));
+                        gm.remove(s_key("include-all"));
+                        gm.remove(s_key("filter"));
+                        gm.remove(s_key("exclude-filter"));
+                        gm.insert(s_key("lazy"), Value::Bool(true));
+                        gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
+                        gm.insert(s_key("proxies"), Value::Sequence(valid));
+                    } else {
+                        restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                    }
                     continue;
                 }
                 let mut applied_tiered = false;
@@ -487,14 +537,19 @@ proxy-groups:
             profile: "test".into(),
             updated_at: "2026-12-08 00:00:00".into(),
             region_strategy: "purity_first".into(),
-            stats: OrderStats { total: 4, valid_quality: 4, elapsed_ms: 10, cache_hits: 0, queried: 4, api_fail: 0 },
+            stats: OrderStats { total: 4, valid_quality: 4, elapsed_ms: 10, cache_hits: 0, queried: 4, api_fail: 0, ..Default::default() },
             fingerprint: OrderFingerprint {
                 region_strategy: "purity_first".into(),
+                region_first: BTreeMap::new(),
                 regions: BTreeMap::new(),
                 ai: BTreeMap::from([("美国-AI-自动".into(), AiFp { first: Some("US-Biz-1".into()), tiers: vec![] })]),
             },
             ai,
             regions,
+            region_orders: BTreeMap::from([(
+                "新加坡-自动".into(),
+                vec!["SG-DC-1".into(), "SG-Home".into(), "SG-DC-2".into()],
+            )]),
             summary: vec![],
         };
 
@@ -549,9 +604,10 @@ proxy-groups:
             profile: "test".into(),
             updated_at: "2026-12-15 00:00:00".into(),
             region_strategy: "latency_first".into(),
-            stats: OrderStats { total: 3, valid_quality: 3, elapsed_ms: 10, cache_hits: 0, queried: 3, api_fail: 0 },
+            stats: OrderStats { total: 3, valid_quality: 3, elapsed_ms: 10, cache_hits: 0, queried: 3, api_fail: 0, ..Default::default() },
             fingerprint: OrderFingerprint {
                 region_strategy: "latency_first".into(),
+                region_first: BTreeMap::new(),
                 regions: BTreeMap::new(),
                 ai: BTreeMap::new(),
             },
@@ -562,6 +618,10 @@ proxy-groups:
                     TierGroup { tier: "T1".into(), rank: 1, nodes: vec!["SG-Home".into()] },
                     TierGroup { tier: "T4c".into(), rank: 6, nodes: vec!["SG-DC-1".into(), "SG-DC-2".into()] },
                 ],
+            )]),
+            region_orders: BTreeMap::from([(
+                "新加坡-自动".into(),
+                vec!["SG-DC-1".into(), "SG-Home".into(), "SG-DC-2".into()],
             )]),
             summary: vec![],
         };
@@ -600,5 +660,77 @@ proxy-groups:
         assert!(fixed.contains("  - normal\n"));
         // 幂等校验
         assert_eq!(fixed, quote_yaml11_ambiguous_scalars(&fixed));
+    }
+
+    #[test]
+    fn weighted_fallback_writes_ordered_flat_fallback_and_downgrades_cleanly() {
+        let yaml_src = r#"
+proxies:
+  - { name: "HK-Fast", type: ss, server: a.example, port: 443 }
+  - { name: "HK-Mid", type: ss, server: b.example, port: 443 }
+  - { name: "HK-Slow", type: ss, server: c.example, port: 443 }
+proxy-groups:
+  - name: "香港-自动"
+    type: url-test
+    tolerance: 80
+    include-all: true
+    filter: "HK"
+"#;
+        let order = OrderDocument {
+            profile: "test".into(),
+            updated_at: "2026-12-16 00:00:00".into(),
+            region_strategy: "weighted_fallback".into(),
+            stats: OrderStats::default(),
+            fingerprint: OrderFingerprint::default(),
+            ai: BTreeMap::new(),
+            regions: BTreeMap::new(),
+            region_orders: BTreeMap::from([(
+                "香港-自动".into(),
+                vec!["HK-Fast".into(), "HK-Mid".into(), "HK-Slow".into()],
+            )]),
+            summary: vec![],
+        };
+
+        let mut v1: Value = serde_yaml::from_str(yaml_src).unwrap();
+        apply_quality_value(&mut v1, Some(&order), true, RegionStrategy::WeightedFallback).unwrap();
+        let dump1 = serde_yaml::to_string(&v1).unwrap();
+
+        let mut v2: Value = serde_yaml::from_str(&dump1).unwrap();
+        apply_quality_value(&mut v2, Some(&order), true, RegionStrategy::WeightedFallback).unwrap();
+        let dump2 = serde_yaml::to_string(&v2).unwrap();
+        assert_eq!(dump1, dump2, "weighted_fallback hook must be idempotent");
+
+        let groups = v2.get("proxy-groups").and_then(Value::as_sequence).unwrap();
+        let hk = groups
+            .iter()
+            .find(|g| g.get("name").and_then(Value::as_str) == Some("香港-自动"))
+            .unwrap();
+        assert_eq!(hk.get("type").and_then(Value::as_str), Some("fallback"));
+        assert!(hk.get("tolerance").is_none());
+        assert!(hk.get("include-all").is_none());
+        let proxies: Vec<&str> = hk
+            .get("proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(proxies, vec!["HK-Fast", "HK-Mid", "HK-Slow"]);
+
+        // 原地切换回 latency_first：自动还原为扁平 url-test 并双遍幂等
+        let mut v3: Value = serde_yaml::from_str(&dump2).unwrap();
+        apply_quality_value(&mut v3, Some(&order), true, RegionStrategy::LatencyFirst).unwrap();
+        let dump3 = serde_yaml::to_string(&v3).unwrap();
+        let groups3 = v3.get("proxy-groups").and_then(Value::as_sequence).unwrap();
+        let hk3 = groups3
+            .iter()
+            .find(|g| g.get("name").and_then(Value::as_str) == Some("香港-自动"))
+            .unwrap();
+        assert_eq!(hk3.get("type").and_then(Value::as_str), Some("url-test"));
+        assert_eq!(hk3.get("tolerance").and_then(Value::as_i64), Some(80));
+
+        let mut v4: Value = serde_yaml::from_str(&dump3).unwrap();
+        apply_quality_value(&mut v4, Some(&order), true, RegionStrategy::LatencyFirst).unwrap();
+        assert_eq!(dump3, serde_yaml::to_string(&v4).unwrap());
     }
 }

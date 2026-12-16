@@ -37,9 +37,24 @@ var callSetConfig = rpc.declare({
 		'enabled', 'cron_enabled', 'cron_hour', 'cron_minute',
 		'cache_ttl_hours', 'cache_prune_days', 'max_cache_entries',
 		'delay_penalty_ms', 'region_strategy', 'region_delay_gap_ms', 'region_delay_ratio_pct',
+		'speedtest_enabled', 'speedtest_url', 'speedtest_top_k',
+		'speedtest_max_secs', 'speedtest_max_mb', 'speedtest_manual_secs', 'speedtest_manual_mb',
+		'speed_cache_ttl_hours', 'weight_purity', 'weight_delay', 'weight_speed',
+		'sticky_score_margin', 'speed_min_mbps',
 		'concurrency', 'min_valid_percent', 'auto_reload',
 		'cron_all_profiles', 'update_repo'
 	]
+});
+
+var callSpeedtest = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'speedtest',
+	params: [ 'group', 'node', 'secs', 'mb' ]
+});
+
+var callSpeedtestStatus = rpc.declare({
+	object: 'luci.node-quality',
+	method: 'speedtest_status'
 });
 
 var callCheckUpdate = rpc.declare({
@@ -81,14 +96,16 @@ var STAGE_MAP = {
 	idle: '空闲',
 	starting_sandbox: '启动隔离沙盒',
 	discovering: '发现节点',
-	delay: '并发测速',
+	delay: '并发测延迟',
 	probe_ip: '探测出口 IP',
 	query_quality: '6 源质量判定',
-	scoring: '计算 8 档排序',
+	speedtest: '决赛圈测速',
+	scoring: '三维综合评分',
 	reloading: '重载 OpenClash',
 	error: '上次执行异常'
 };
 var REGION_STRATEGY_MAP = {
+	weighted_fallback: '综合评分顺位',
 	latency_first: '低延迟优先',
 	balanced: '均衡降档',
 	purity_first: '严格纯净度'
@@ -113,18 +130,30 @@ return view.extend({
 			callStatus().catch(function(e) { return { ok: false, error: String(e) }; }),
 			callOrders().catch(function(e) { return { ok: false, profiles: {} }; }),
 			callGetConfig().catch(function(e) { return { ok: false }; }),
-			callLog(150).catch(function() { return { ok: true, content: '' }; })
+			callLog(150).catch(function() { return { ok: true, content: '' }; }),
+			callSpeedtestStatus().catch(function() { return { ok: false, active_choices: [] }; })
 		]);
 	},
 
 	render: function(results) {
 		var self = this;
+		var spStatusRes = results[4] || {};
+		var initSpeedtest = spStatusRes.speedtest || (results[0] && results[0].speedtest) || null;
+		var initChoices = Array.isArray(spStatusRes.active_choices) ? spStatusRes.active_choices : [];
+		var defaultSpeedGroup = '节点选择';
+		if (initChoices.length > 0 && !initChoices.some(function(c) { return c.group === defaultSpeedGroup; })) {
+			defaultSpeedGroup = initChoices[0].group;
+		}
 		this.state = {
 			status: results[0] || {},
 			orders: results[1] || { profiles: {} },
 			config: (results[2] && results[2].config) || null,
 			configError: (results[2] && results[2].error) || '',
 			logText: (results[3] && results[3].content) || '',
+			speedtest: initSpeedtest,
+			activeChoices: initChoices,
+			selectedSpeedGroup: defaultSpeedGroup,
+			wasSpeedtesting: !!(initSpeedtest && initSpeedtest.running),
 			activeTab: 'board',
 			activeProfile: '',
 			filterRegion: 'ALL',
@@ -168,11 +197,19 @@ return view.extend({
 				if (!st || !st.ok) return;
 				var nowRunning = !!(st.state && st.state.running);
 				var finishedJustNow = self.state.wasRunning && !nowRunning;
+				var sp = st.speedtest || null;
+				var nowSpRunning = !!(sp && sp.running);
+				var spFinishedJustNow = self.state.wasSpeedtesting && !nowSpRunning;
 				self.state.status = st;
 				self.state.wasRunning = nowRunning;
+				if (sp) self.state.speedtest = sp;
+				self.state.wasSpeedtesting = nowSpRunning;
+				if (spFinishedJustNow) {
+					self.state.feedback = self.formatSpeedtestFeedback(sp);
+				}
 				self.renderHeader();
 				self.renderBanner();
-				if (finishedJustNow || nowRunning) {
+				if (finishedJustNow || nowRunning || spFinishedJustNow) {
 					callLog(150).then(function(lg) {
 						if (lg && lg.ok) {
 							self.state.logText = lg.content || '';
@@ -180,8 +217,13 @@ return view.extend({
 						}
 					}).catch(function() {});
 				}
-				if (finishedJustNow) {
-					callOrders().then(function(ord) {
+				if (finishedJustNow || spFinishedJustNow) {
+					Promise.all([
+						callOrders().catch(function() { return null; }),
+						callSpeedtestStatus().catch(function() { return null; })
+					]).then(function(pair) {
+						var ord = pair[0];
+						var spRes = pair[1];
 						if (ord && ord.ok) {
 							self.state.orders = ord;
 							var plist2 = self.getProfileList();
@@ -190,8 +232,12 @@ return view.extend({
 								var act2 = ord.active_profile || '';
 								self.state.activeProfile = plist2.some(function(p) { return p.name === act2; }) ? act2 : plist2[0].name;
 							}
-							self.renderAll();
 						}
+						if (spRes && spRes.ok) {
+							if (spRes.speedtest) self.state.speedtest = spRes.speedtest;
+							if (Array.isArray(spRes.active_choices)) self.state.activeChoices = spRes.active_choices;
+						}
+						self.renderAll();
 					}).catch(function() {});
 				}
 			}).catch(function() {});
@@ -279,6 +325,56 @@ return view.extend({
 	getCurrentProfile: function() {
 		var profiles = (this.state.orders && this.state.orders.profiles) || {};
 		return profiles[this.state.activeProfile] || null;
+	},
+
+	formatSpeedtestFeedback: function(sp) {
+		if (!sp) return { type: 'info', text: '测速已结束' };
+		var label = (sp.chain && sp.chain.length > 1) ? sp.chain.join(' → ') : (sp.resolved_node || sp.target || '节点');
+		if (sp.result && sp.result.ok) {
+			var mbps = Number(sp.result.speed_mbps || 0);
+			var mbs = (mbps / 8).toFixed(1);
+			var usedMb = ((sp.result.bytes || 0) / 1048576).toFixed(1);
+			var ttfb = sp.result.ttfb_ms != null ? (sp.result.ttfb_ms + ' ms') : '-';
+			return {
+				type: 'ok',
+				text: '测速完成：' + label + ' · ' + mbps.toFixed(1) + ' Mbps (' + mbs + ' MB/s) · TTFB ' + ttfb + ' · 消耗 ' + usedMb + ' MB'
+			};
+		}
+		return {
+			type: 'err',
+			text: '测速失败（' + label + '）：' + (sp.error || (sp.result && sp.result.error) || '连接超时或无响应')
+		};
+	},
+
+	triggerSpeedtest: function(opts) {
+		var self = this;
+		var group = (opts && opts.group) ? String(opts.group) : '';
+		var node = (opts && opts.node) ? String(opts.node) : '';
+		var label = node ? ('节点「' + node + '」') : ('策略组「' + (group || '节点选择') + '」当前出口');
+		this.state.feedback = { type: 'info', text: '正在启动' + label + '测速（隔离探测槽执行，不影响当前上网）...' };
+		this.renderBanner();
+		callSpeedtest(node ? '' : (group || '节点选择'), node, 0, 0).then(function(res) {
+			if (res && res.ok && res.started) {
+				self.state.wasSpeedtesting = true;
+				self.state.speedtest = {
+					running: true,
+					target: node || group || '节点选择',
+					resolved_node: node || '',
+					chain: node ? [node] : []
+				};
+				self.state.feedback = null;
+			} else if (res && res.ok) {
+				self.state.feedback = { type: 'info', text: res.message || '已有测速或巡检任务正在执行' };
+			} else {
+				self.state.feedback = { type: 'err', text: (res && res.error) || '启动测速失败' };
+			}
+			self.renderHeader();
+			self.renderBanner();
+			self.renderBody();
+		}).catch(function(err) {
+			self.state.feedback = { type: 'err', text: '测速调用失败: ' + String(err) };
+			self.renderBanner();
+		});
 	},
 
 	triggerRun: function(opts) {
@@ -403,15 +499,18 @@ return view.extend({
 		var metaItems = [
 			'当前生效：' + (st.active_profile || '-'),
 			'可用订阅：' + availCount + ' 份',
-			'地区策略：' + (REGION_STRATEGY_MAP[st.region_strategy] || '低延迟优先'),
+			'地区策略：' + (REGION_STRATEGY_MAP[st.region_strategy] || '综合评分顺位'),
 			'内核：' + (st.clash_running ? ('运行中 (PID ' + st.clash_pid + ')') : '未运行'),
 			'并发槽：' + (st.ready_slots || 0) + ' 路',
 			'每日定时：' + (st.cron || '-'),
-			'缓存 IP：' + (st.cache_entries || 0) + ' 条',
-			'v' + (st.version || '1.0.0')
+			'IP 缓存：' + (st.cache_entries || 0) + ' 条',
+			'速度缓存：' + (st.speed_cache_entries || 0) + ' 条',
+			'v' + (st.version || '1.4.0')
 		];
 
 		var isUpdating = !!(this.state.wasUpdating || (this.state.updateProgress && this.state.updateProgress.running));
+		var isSpeedtesting = !!(this.state.wasSpeedtesting || (this.state.speedtest && this.state.speedtest.running));
+		var busy = isRunning || isUpdating || isSpeedtesting;
 
 		var runLabel = isRunning ? '检测中...' : (selectedIsSandbox ? '沙盒检测此订阅' : '检测此订阅');
 		var btnRun = E('button', {
@@ -419,14 +518,14 @@ return view.extend({
 			'title': selectedIsSandbox
 				? ('在隔离沙盒中检测「' + selectedName + '」，不切换不重启 OpenClash')
 				: ('检测订阅「' + (selectedName || st.active_profile || '当前') + '」'),
-			'disabled': (isRunning || isUpdating) ? 'disabled' : null,
+			'disabled': busy ? 'disabled' : null,
 			'click': function() { self.triggerRun({ forceRefresh: false, profile: selectedName }); }
 		}, runLabel);
 
 		var btnForce = E('button', {
 			'class': 'nq-btn',
-			'title': '忽略 72 小时 IP 缓存，重新对当前所选订阅进行 6 源质量判定',
-			'disabled': (isRunning || isUpdating) ? 'disabled' : null,
+			'title': '忽略 IP 与速度缓存，重新执行完整探测与决赛圈测速',
+			'disabled': busy ? 'disabled' : null,
 			'click': function() { self.triggerRun({ forceRefresh: true, profile: selectedName }); }
 		}, '强制刷新');
 
@@ -436,10 +535,36 @@ return view.extend({
 			actionBtns.push(E('button', {
 				'class': 'nq-btn',
 				'title': '依次检测全部 ' + availCount + ' 份订阅，非当前订阅自动走隔离沙盒，不影响上网',
-				'disabled': (isRunning || isUpdating) ? 'disabled' : null,
+				'disabled': busy ? 'disabled' : null,
 				'click': function() { self.triggerRun({ forceRefresh: false, allProfiles: true }); }
 			}, '检测全部'));
 		}
+
+		// 当前出口快速测速（支持下拉选策略组，隔离探测槽流式限流）
+		var speedCtrlChildren = [];
+		var choices = Array.isArray(this.state.activeChoices) ? this.state.activeChoices : [];
+		if (choices.length > 0) {
+			var selGrp = this.state.selectedSpeedGroup || choices[0].group;
+			speedCtrlChildren.push(E('select', {
+				'class': 'nq-select nq-speed-sel',
+				'title': '选择要测试当前落地出口的策略组',
+				'disabled': busy ? 'disabled' : null,
+				'change': function(ev) { self.state.selectedSpeedGroup = ev.target.value; }
+			}, choices.map(function(c) {
+				var optLabel = c.group + ' (' + c.node + ')';
+				return E('option', { 'value': c.group, 'selected': c.group === selGrp ? 'selected' : null }, optLabel);
+			})));
+		}
+		speedCtrlChildren.push(E('button', {
+			'class': 'nq-btn',
+			'title': '经隔离探测槽对所选策略组当前实际落地节点执行流式限流测速',
+			'disabled': (busy || !st.clash_running) ? 'disabled' : null,
+			'click': function() {
+				var grp = self.state.selectedSpeedGroup || (choices.length > 0 ? choices[0].group : '节点选择');
+				self.triggerSpeedtest({ group: grp });
+			}
+		}, isSpeedtesting ? '测速中...' : '测当前网速'));
+		actionBtns.push(E('span', { 'class': 'nq-speed-ctrl' }, speedCtrlChildren));
 
 		var btnUpdate = E('button', {
 			'class': 'nq-btn',
@@ -519,6 +644,17 @@ return view.extend({
 				E('span', {}, '正在检测 ' + (runSt.profile || '') + modeTag + batchTag + ' · ' + progText),
 				E('div', { 'class': 'nq-progress-wrap' }, [
 					E('div', { 'class': 'nq-progress-bar', 'style': 'width:' + pct + '%' })
+				])
+			]));
+			return;
+		}
+		var sp = this.state.speedtest;
+		if (sp && sp.running) {
+			var spLabel = (sp.chain && sp.chain.length > 1) ? sp.chain.join(' → ') : (sp.resolved_node || sp.target || '当前出口');
+			this.bannerEl.appendChild(E('div', { 'class': 'nq-banner' }, [
+				E('span', {}, '正在测速：' + spLabel + ' · 隔离探测槽流式限流中，不影响日常上网...'),
+				E('div', { 'class': 'nq-progress-wrap' }, [
+					E('div', { 'class': 'nq-progress-bar', 'style': 'width:62%' })
 				])
 			]));
 			return;
@@ -706,11 +842,15 @@ return view.extend({
 					var info = smap[nm] || {};
 					var tier = info.tier || 'T5';
 					var dtxt = info.ai_delay != null ? (info.ai_delay + ' ms') : (info.delay != null ? (info.delay + ' ms') : '-');
+					var spTxt = info.speed_mbps != null ? (Number(info.speed_mbps).toFixed(1) + ' Mbps') : '';
+					var metricEls = [];
+					if (spTxt) metricEls.push(E('span', { 'class': 'nq-mono ' + self.speedClass(info.speed_mbps) }, spTxt));
+					metricEls.push(E('span', { 'class': 'nq-mono' }, dtxt));
 					item.appendChild(E('div', { 'class': 'nq-ai-row' }, [
 						E('span', { 'class': 'nq-rank-num' + (idx === 0 ? ' first' : '') }, String(idx + 1)),
 						E('span', { 'class': 'nq-badge nq-b-' + tier }, tier),
 						E('span', {}, nm),
-						E('span', { 'class': 'nq-mono', 'style': 'color:var(--nq-muted)' }, dtxt)
+						E('span', { 'class': 'nq-row-metrics' }, metricEls)
 					]));
 				});
 				aiBox.appendChild(item);
@@ -718,23 +858,35 @@ return view.extend({
 		}
 
 		var regOrder = ['新加坡-自动', '日本-自动', '美国-自动', '香港-自动', '台湾-自动', '越南-自动'];
-		var regKeys = regOrder.filter(function(k) { return cur.regions && cur.regions[k]; });
+		var regKeys = regOrder.filter(function(k) {
+			return (cur.region_orders && cur.region_orders[k]) || (cur.regions && cur.regions[k]);
+		});
+		Object.keys(cur.region_orders || {}).forEach(function(k) { if (regKeys.indexOf(k) < 0) regKeys.push(k); });
 		Object.keys(cur.regions || {}).forEach(function(k) { if (regKeys.indexOf(k) < 0) regKeys.push(k); });
 
 		var docStrategy = cur.region_strategy || 'purity_first';
 		var cfgStrategy = (this.state.config && this.state.config.region_strategy) || st.region_strategy || docStrategy;
-		var regSubTitle = docStrategy === 'latency_first'
-			? ('低延迟优先 · 仅左侧 AI 组锁定纯净度 · ' + (cur.updated_at || '-'))
-			: (docStrategy === 'balanced'
-				? ('均衡模式 · 高延迟自动降档 · ' + (cur.updated_at || '-'))
-				: ('检测时间：' + (cur.updated_at || '-')));
+		var spTested = (cur.stats && cur.stats.speed_tested) || 0;
+		var spCached = (cur.stats && cur.stats.speed_cache_hits) || 0;
+		var spNote = (spTested > 0 || spCached > 0) ? (' · 测速 ' + spTested + ' / 缓存 ' + spCached) : '';
+		var regSubTitle = docStrategy === 'weighted_fallback'
+			? ('三维加权 Fallback（纯净度+延迟+速度）' + spNote + ' · ' + (cur.updated_at || '-'))
+			: (docStrategy === 'latency_first'
+				? ('低延迟优先 · 仅左侧 AI 组锁定纯净度 · ' + (cur.updated_at || '-'))
+				: (docStrategy === 'balanced'
+					? ('均衡模式 · 高延迟自动降档 · ' + (cur.updated_at || '-'))
+					: ('检测时间：' + (cur.updated_at || '-'))));
 		if (cfgStrategy !== docStrategy) {
 			regSubTitle += ' · 已设为' + (REGION_STRATEGY_MAP[cfgStrategy] || cfgStrategy) + '，待下次检测生效';
 		}
 
+		var regTitle = docStrategy === 'weighted_fallback'
+			? '地区自动组（综合评分顺位）'
+			: (docStrategy === 'latency_first' ? '地区自动组（低延迟优先）' : '地区自动分层');
+
 		var regBox = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
-				E('span', {}, docStrategy === 'latency_first' ? '地区自动组（低延迟优先）' : '地区自动分层'),
+				E('span', {}, regTitle),
 				E('small', {}, regSubTitle)
 			])
 		]);
@@ -742,7 +894,40 @@ return view.extend({
 			regBox.appendChild(E('div', { 'class': 'nq-empty' }, '暂无地区分组数据'));
 		} else {
 			regKeys.forEach(function(k) {
-				var tiers = cur.regions[k] || [];
+				var tiers = (cur.regions && cur.regions[k]) || [];
+				if (docStrategy === 'weighted_fallback') {
+					var ordered = (cur.region_orders && cur.region_orders[k]) || [];
+					if (ordered.length === 0) {
+						tiers.forEach(function(td) {
+							(td.nodes || []).forEach(function(nm) { ordered.push(nm); });
+						});
+					}
+					var item = E('div', { 'class': 'nq-group-item' }, [
+						E('div', { 'class': 'nq-group-head' }, [
+							E('span', {}, k),
+							E('span', { 'class': 'nq-tag' }, 'Fallback · ' + ordered.length + ' 节点')
+						])
+					]);
+					ordered.slice(0, 3).forEach(function(nm, idx) {
+						var info = smap[nm] || {};
+						var tier = info.tier || 'T5';
+						var scoreTxt = info.composite_score != null ? (Number(info.composite_score).toFixed(1) + '分') : '';
+						var spTxt = info.speed_mbps != null ? (Number(info.speed_mbps).toFixed(1) + ' Mbps') : '';
+						var dtxt = info.delay != null ? (info.delay + ' ms') : '-';
+						var mEls = [];
+						if (scoreTxt) mEls.push(E('span', { 'class': 'nq-mono nq-score-val' }, scoreTxt));
+						if (spTxt) mEls.push(E('span', { 'class': 'nq-mono ' + self.speedClass(info.speed_mbps) }, spTxt));
+						mEls.push(E('span', { 'class': 'nq-mono' }, dtxt));
+						item.appendChild(E('div', { 'class': 'nq-ai-row' }, [
+							E('span', { 'class': 'nq-rank-num' + (idx === 0 ? ' first' : '') }, String(idx + 1)),
+							E('span', { 'class': 'nq-badge nq-b-' + tier }, tier),
+							E('span', {}, nm),
+							E('span', { 'class': 'nq-row-metrics' }, mEls)
+						]));
+					});
+					regBox.appendChild(item);
+					return;
+				}
 				var mode = docStrategy === 'latency_first'
 					? 'URL-Test · 低延迟优先'
 					: (tiers.length >= 2 ? ('Fallback · ' + tiers.length + ' 级回退') : 'URL-Test · 同档直选');
@@ -799,20 +984,7 @@ return view.extend({
 			return true;
 		});
 
-		rows.sort(function(a, b) {
-			var k = self.state.sortKey;
-			var va = a[k], vb = b[k];
-			if (k === 'delay' || k === 'ai_delay' || k === 'rank') {
-				va = (va == null ? 999999 : Number(va));
-				vb = (vb == null ? 999999 : Number(vb));
-				if (va !== vb) return self.state.sortAsc ? (va - vb) : (vb - va);
-				return (a.rank - b.rank) || ((a.delay == null ? 999999 : a.delay) - (b.delay == null ? 999999 : b.delay));
-			}
-			va = String(va == null ? '' : va);
-			vb = String(vb == null ? '' : vb);
-			var cmp = va.localeCompare(vb, 'zh-CN');
-			return self.state.sortAsc ? cmp : -cmp;
-		});
+		this.sortRows(rows);
 
 		var hasFilter = this.state.filterRegion !== 'ALL' || this.state.filterTier !== 'ALL' || this.state.filterRisk !== 'ALL' || !!q;
 
@@ -852,24 +1024,30 @@ return view.extend({
 
 		var cols = [
 			{ key: 'region', label: '地区' },
+			{ key: 'composite_score', label: '综合分', defaultDesc: true },
 			{ key: 'rank', label: '档位' },
 			{ key: 'name', label: '节点名称' },
+			{ key: 'speed_mbps', label: '实测速度', defaultDesc: true },
 			{ key: 'delay', label: '常规延迟' },
 			{ key: 'ai_delay', label: 'OpenAI 延迟' },
 			{ key: 'type', label: 'IP 类型' },
 			{ key: 'risk', label: '风险状态' },
 			{ key: 'ip', label: '出口 IP' },
 			{ key: 'org', label: '归属组织' },
-			{ key: 'source', label: '来源' }
+			{ key: 'source', label: '来源' },
+			{ key: '_action', label: '操作', sortable: false }
 		];
 
 		var thead = E('thead', {}, [
 			E('tr', {}, cols.map(function(col) {
+				if (col.sortable === false) {
+					return E('th', { 'style': 'cursor:default;' }, col.label);
+				}
 				var arrow = self.state.sortKey === col.key ? (self.state.sortAsc ? ' ▲' : ' ▼') : '';
 				return E('th', {
 					'click': function() {
 						if (self.state.sortKey === col.key) self.state.sortAsc = !self.state.sortAsc;
-						else { self.state.sortKey = col.key; self.state.sortAsc = true; }
+						else { self.state.sortKey = col.key; self.state.sortAsc = !col.defaultDesc; }
 						self.renderBody();
 					}
 				}, col.label + arrow);
@@ -882,7 +1060,7 @@ return view.extend({
 
 		var tablePanel = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
-				E('span', {}, '全部节点纯净度明细'),
+				E('span', {}, '全部节点质量与测速明细'),
 				this.rowCountEl
 			]),
 			E('div', { 'class': 'nq-controls' }, [
@@ -907,6 +1085,42 @@ return view.extend({
 		this.bodyEl.appendChild(tablePanel);
 	},
 
+	speedClass: function(mbps) {
+		if (mbps == null) return '';
+		var v = Number(mbps);
+		var minTh = (this.state.config && this.state.config.speed_min_mbps) || 15;
+		if (v >= 100) return 'nq-speed-fast';
+		if (v < 5) return 'nq-speed-slow';
+		if (v < minTh) return 'nq-speed-warn';
+		return '';
+	},
+
+	sortRows: function(rows) {
+		var self = this;
+		rows.sort(function(a, b) {
+			var k = self.state.sortKey;
+			var va = a[k], vb = b[k];
+			if (k === 'delay' || k === 'ai_delay' || k === 'rank') {
+				va = (va == null ? 999999 : Number(va));
+				vb = (vb == null ? 999999 : Number(vb));
+				if (va !== vb) return self.state.sortAsc ? (va - vb) : (vb - va);
+				return (a.rank - b.rank) || ((a.delay == null ? 999999 : a.delay) - (b.delay == null ? 999999 : b.delay));
+			}
+			if (k === 'composite_score' || k === 'speed_mbps') {
+				var na = (va == null), nb = (vb == null);
+				if (na !== nb) return na ? 1 : -1;
+				if (!na && Number(va) !== Number(vb)) {
+					return self.state.sortAsc ? (Number(va) - Number(vb)) : (Number(vb) - Number(va));
+				}
+				return (a.rank - b.rank) || ((a.delay == null ? 999999 : a.delay) - (b.delay == null ? 999999 : b.delay));
+			}
+			va = String(va == null ? '' : va);
+			vb = String(vb == null ? '' : vb);
+			var cmp = va.localeCompare(vb, 'zh-CN');
+			return self.state.sortAsc ? cmp : -cmp;
+		});
+	},
+
 	renderTableBodyOnly: function(_unused, cur) {
 		var self = this;
 		var q = (this.state.searchText || '').trim().toLowerCase();
@@ -921,24 +1135,12 @@ return view.extend({
 			}
 			return true;
 		});
-		rows.sort(function(a, b) {
-			var k = self.state.sortKey;
-			var va = a[k], vb = b[k];
-			if (k === 'delay' || k === 'ai_delay' || k === 'rank') {
-				va = (va == null ? 999999 : Number(va));
-				vb = (vb == null ? 999999 : Number(vb));
-				if (va !== vb) return self.state.sortAsc ? (va - vb) : (vb - va);
-				return (a.rank - b.rank) || ((a.delay == null ? 999999 : a.delay) - (b.delay == null ? 999999 : b.delay));
-			}
-			va = String(va == null ? '' : va);
-			vb = String(vb == null ? '' : vb);
-			var cmp = va.localeCompare(vb, 'zh-CN');
-			return self.state.sortAsc ? cmp : -cmp;
-		});
+		this.sortRows(rows);
 		this.fillTableRows(rows, (cur.summary || []).length);
 	},
 
 	fillTableRows: function(rows, totalLen) {
+		var self = this;
 		if (!this.tbodyEl) return;
 		this.tbodyEl.innerHTML = '';
 		if (this.rowCountEl) {
@@ -946,10 +1148,20 @@ return view.extend({
 		}
 		if (rows.length === 0) {
 			this.tbodyEl.appendChild(E('tr', {}, [
-				E('td', { 'colspan': '10', 'class': 'nq-empty' }, '无匹配节点')
+				E('td', { 'colspan': '13', 'class': 'nq-empty' }, '无匹配节点')
 			]));
 			return;
 		}
+		var st = this.state.status || {};
+		var activeProf = (this.state.orders && this.state.orders.active_profile) || st.active_profile || '';
+		var canSpeedtestRow = !!(st.clash_running && activeProf && this.state.activeProfile === activeProf);
+		var isBusy = !!(
+			(st.state && st.state.running) ||
+			this.state.wasSpeedtesting ||
+			(this.state.speedtest && this.state.speedtest.running) ||
+			this.state.wasUpdating
+		);
+
 		rows.forEach(function(r) {
 			var riskCls = r.risk === 'clean' ? 'nq-risk-clean' : (/(Abuser|Tor)/.test(r.risk) ? 'nq-risk-high' : (r.risk === '-' ? '' : 'nq-risk-warn'));
 			var riskTxt = r.risk === 'clean' ? '纯净' : r.risk;
@@ -968,17 +1180,39 @@ return view.extend({
 				}
 			}, r.ip) : E('span', { 'class': 'nq-mono' }, '-');
 
+			var scoreTxt = r.composite_score != null ? Number(r.composite_score).toFixed(1) : '-';
+			var spEl;
+			if (r.speed_mbps != null) {
+				var mbps = Number(r.speed_mbps);
+				var tip = (mbps / 8).toFixed(1) + ' MB/s' + (r.speed_ttfb_ms != null ? (' · TTFB ' + r.speed_ttfb_ms + ' ms') : '');
+				spEl = E('span', { 'class': 'nq-mono ' + self.speedClass(mbps), 'title': tip }, mbps.toFixed(1) + ' Mbps');
+			} else {
+				spEl = E('span', { 'class': 'nq-mono', 'style': 'color:var(--nq-muted)' }, '-');
+			}
+
+			var actionEl = canSpeedtestRow
+				? E('button', {
+					'class': 'nq-btn nq-btn-xs',
+					'title': '经隔离槽单测该节点下载速度',
+					'disabled': isBusy ? 'disabled' : null,
+					'click': function() { self.triggerSpeedtest({ node: r.name }); }
+				}, '测速')
+				: E('span', { 'style': 'color:var(--nq-muted)', 'title': '仅当前生效订阅支持单节点实时测速' }, '-');
+
 			this.tbodyEl.appendChild(E('tr', {}, [
 				E('td', {}, r.region || '-'),
+				E('td', { 'class': 'nq-mono nq-score-val' }, scoreTxt),
 				E('td', {}, E('span', { 'class': 'nq-badge nq-b-' + r.tier }, r.tier)),
 				E('td', {}, r.name || '-'),
+				E('td', {}, spEl),
 				E('td', { 'class': 'nq-mono' }, r.delay != null ? (r.delay + ' ms') : '-'),
 				E('td', { 'class': 'nq-mono' }, r.ai_delay != null ? (r.ai_delay + ' ms') : '-'),
 				E('td', {}, TYPE_MAP[r.type] || r.type || '-'),
 				E('td', { 'class': riskCls }, riskTxt),
 				E('td', {}, ipEl),
 				E('td', { 'class': 'nq-org' }, r.org || '-'),
-				E('td', { 'class': 'nq-mono', 'style': 'color:var(--nq-muted)' }, r.source || '-')
+				E('td', { 'class': 'nq-mono', 'style': 'color:var(--nq-muted)' }, r.source || '-'),
+				E('td', {}, actionEl)
 			]));
 		}, this);
 	},
@@ -988,13 +1222,20 @@ return view.extend({
 		var c = this.state.config || {
 			enabled: true, cron_enabled: true, cron_hour: 4, cron_minute: 30,
 			cache_ttl_hours: 72, cache_prune_days: 7, max_cache_entries: 2000,
-			delay_penalty_ms: 1500, region_strategy: 'latency_first',
+			delay_penalty_ms: 1500, region_strategy: 'weighted_fallback',
 			region_delay_gap_ms: 50, region_delay_ratio_pct: 180,
+			speedtest_enabled: true,
+			speedtest_url: 'https://speed.cloudflare.com/__down?bytes=26214400',
+			speedtest_top_k: 3, speedtest_max_secs: 3, speedtest_max_mb: 10,
+			speedtest_manual_secs: 5, speedtest_manual_mb: 25,
+			speed_cache_ttl_hours: 24,
+			weight_purity: 25, weight_delay: 35, weight_speed: 40,
+			sticky_score_margin: 5, speed_min_mbps: 15,
 			concurrency: 4, min_valid_percent: 50, auto_reload: true,
 			cron_all_profiles: false,
 			update_repo: 'haihaihailailo/openwrt-node-quality'
 		};
-		var curStrategy = c.region_strategy || 'latency_first';
+		var curStrategy = c.region_strategy || 'weighted_fallback';
 		var curGap = c.region_delay_gap_ms != null ? c.region_delay_gap_ms : 50;
 		var curRatio = c.region_delay_ratio_pct != null ? c.region_delay_ratio_pct : 180;
 
@@ -1008,16 +1249,19 @@ return view.extend({
 				inp
 			]);
 		}
-		function textField(key, label, placeholder) {
-			var inp = E('input', { 'class': 'nq-input', 'type': 'text', 'placeholder': placeholder || '', 'value': String(c[key] || '') });
+		function textField(key, label, placeholder, fallbackVal) {
+			var val = (c[key] != null && c[key] !== '') ? c[key] : (fallbackVal || '');
+			var inp = E('input', { 'class': 'nq-input', 'type': 'text', 'placeholder': placeholder || '', 'value': String(val) });
 			refs[key] = inp;
 			return E('div', { 'class': 'nq-field' }, [
 				E('label', {}, label),
 				inp
 			]);
 		}
-		function checkField(key, label) {
-			var inp = E('input', { 'type': 'checkbox', 'checked': c[key] ? 'checked' : null });
+		function checkField(key, label, onChange) {
+			var attrs = { 'type': 'checkbox', 'checked': c[key] ? 'checked' : null };
+			if (onChange) attrs.change = onChange;
+			var inp = E('input', attrs);
 			refs[key] = inp;
 			return E('div', { 'class': 'nq-check-row' }, [
 				inp,
@@ -1025,17 +1269,22 @@ return view.extend({
 			]);
 		}
 
-		function syncBalancedFields() {
+		function syncConditionalFields() {
 			var isBal = refs.region_strategy && refs.region_strategy.value === 'balanced';
 			if (refs.region_delay_gap_ms) refs.region_delay_gap_ms.disabled = !isBal;
 			if (refs.region_delay_ratio_pct) refs.region_delay_ratio_pct.disabled = !isBal;
+			var spOn = refs.speedtest_enabled ? !!refs.speedtest_enabled.checked : true;
+			if (refs.speedtest_top_k) refs.speedtest_top_k.disabled = !spOn;
+			if (refs.speedtest_max_secs) refs.speedtest_max_secs.disabled = !spOn;
+			if (refs.speedtest_max_mb) refs.speedtest_max_mb.disabled = !spOn;
 		}
 
 		var strategySel = E('select', {
 			'class': 'nq-select',
-			'change': syncBalancedFields
+			'change': syncConditionalFields
 		}, [
-			E('option', { 'value': 'latency_first', 'selected': curStrategy === 'latency_first' ? 'selected' : null }, '低延迟优先（推荐，仅 AI 组锁定纯净度）'),
+			E('option', { 'value': 'weighted_fallback', 'selected': curStrategy === 'weighted_fallback' ? 'selected' : null }, '综合评分固定顺位（推荐，纯净度+延迟+速度 Fallback）'),
+			E('option', { 'value': 'latency_first', 'selected': curStrategy === 'latency_first' ? 'selected' : null }, '低延迟优先（原生 URL-Test，仅 AI 组锁定纯净度）'),
 			E('option', { 'value': 'balanced', 'selected': curStrategy === 'balanced' ? 'selected' : null }, '均衡（纯净度优先，同区高延迟自动降档）'),
 			E('option', { 'value': 'purity_first', 'selected': curStrategy === 'purity_first' ? 'selected' : null }, '严格纯净度优先（全地区按 8 档回退）')
 		]);
@@ -1047,7 +1296,21 @@ return view.extend({
 
 		var gapField = numField('region_delay_gap_ms', '均衡降档延迟差值 (ms, 20-1000)', 20, 1000, curGap);
 		var ratioField = numField('region_delay_ratio_pct', '均衡降档延迟倍率 (%, 110-500)', 110, 500, curRatio);
-		syncBalancedFields();
+
+		var spEnabledField = checkField('speedtest_enabled', '启用巡检决赛圈自动限流测速', syncConditionalFields);
+		var spUrlField = textField('speedtest_url', '测速下载 URL（仅公网 http/https）', 'https://speed.cloudflare.com/__down?bytes=26214400', 'https://speed.cloudflare.com/__down?bytes=26214400');
+		var spTopKField = numField('speedtest_top_k', '每地区决赛圈测速数量 Top-K (1-6)', 1, 6, 3);
+		var spMaxSecsField = numField('speedtest_max_secs', '巡检单节点测速限时 (秒, 2-15)', 2, 15, 3);
+		var spMaxMbField = numField('speedtest_max_mb', '巡检单节点流量上限 (MB, 2-50)', 2, 50, 10);
+		var spManSecsField = numField('speedtest_manual_secs', '手动测速限时 (秒, 2-15)', 2, 15, 5);
+		var spManMbField = numField('speedtest_manual_mb', '手动测速流量上限 (MB, 5-100)', 5, 100, 25);
+		var spTtlField = numField('speed_cache_ttl_hours', '速度缓存有效期 (小时, 1-168)', 1, 168, 24);
+		var wPurityField = numField('weight_purity', '纯净度权重 (0-100)', 0, 100, 25);
+		var wDelayField = numField('weight_delay', '延迟权重 (0-100)', 0, 100, 35);
+		var wSpeedField = numField('weight_speed', '速度权重 (0-100)', 0, 100, 40);
+		var stickyField = numField('sticky_score_margin', '冠军防震荡分差 (0-30)', 0, 30, 5);
+		var minMbpsField = numField('speed_min_mbps', '低速惩罚阈值 (Mbps, 1-200)', 1, 200, 15);
+		syncConditionalFields();
 
 		var msgBox = E('div');
 		var saveBtn = E('button', {
@@ -1063,9 +1326,22 @@ return view.extend({
 					cache_prune_days: parseInt(refs.cache_prune_days.value, 10),
 					max_cache_entries: parseInt(refs.max_cache_entries.value, 10),
 					delay_penalty_ms: parseInt(refs.delay_penalty_ms.value, 10),
-					region_strategy: String(refs.region_strategy.value || 'latency_first'),
+					region_strategy: String(refs.region_strategy.value || 'weighted_fallback'),
 					region_delay_gap_ms: parseInt(refs.region_delay_gap_ms.value, 10),
 					region_delay_ratio_pct: parseInt(refs.region_delay_ratio_pct.value, 10),
+					speedtest_enabled: !!refs.speedtest_enabled.checked,
+					speedtest_url: String(refs.speedtest_url.value || '').trim(),
+					speedtest_top_k: parseInt(refs.speedtest_top_k.value, 10),
+					speedtest_max_secs: parseInt(refs.speedtest_max_secs.value, 10),
+					speedtest_max_mb: parseInt(refs.speedtest_max_mb.value, 10),
+					speedtest_manual_secs: parseInt(refs.speedtest_manual_secs.value, 10),
+					speedtest_manual_mb: parseInt(refs.speedtest_manual_mb.value, 10),
+					speed_cache_ttl_hours: parseInt(refs.speed_cache_ttl_hours.value, 10),
+					weight_purity: parseInt(refs.weight_purity.value, 10),
+					weight_delay: parseInt(refs.weight_delay.value, 10),
+					weight_speed: parseInt(refs.weight_speed.value, 10),
+					sticky_score_margin: parseInt(refs.sticky_score_margin.value, 10),
+					speed_min_mbps: parseInt(refs.speed_min_mbps.value, 10),
 					concurrency: parseInt(refs.concurrency.value, 10),
 					min_valid_percent: parseInt(refs.min_valid_percent.value, 10),
 					auto_reload: !!refs.auto_reload.checked,
@@ -1078,6 +1354,10 @@ return view.extend({
 					payload.enabled, payload.cron_enabled, payload.cron_hour, payload.cron_minute,
 					payload.cache_ttl_hours, payload.cache_prune_days, payload.max_cache_entries,
 					payload.delay_penalty_ms, payload.region_strategy, payload.region_delay_gap_ms, payload.region_delay_ratio_pct,
+					payload.speedtest_enabled, payload.speedtest_url, payload.speedtest_top_k,
+					payload.speedtest_max_secs, payload.speedtest_max_mb, payload.speedtest_manual_secs, payload.speedtest_manual_mb,
+					payload.speed_cache_ttl_hours, payload.weight_purity, payload.weight_delay, payload.weight_speed,
+					payload.sticky_score_margin, payload.speed_min_mbps,
 					payload.concurrency, payload.min_valid_percent, payload.auto_reload,
 					payload.cron_all_profiles, payload.update_repo
 				).then(function(res) {
@@ -1123,7 +1403,26 @@ return view.extend({
 				numField('max_cache_entries', '缓存条目上限 (100-5000)', 100, 5000, 2000),
 				numField('delay_penalty_ms', '高延迟降档阈值 (ms, 200-10000)', 200, 10000, 1500),
 				numField('min_valid_percent', '最低有效质量率门槛 (%, 10-100)', 10, 100, 50),
-				textField('update_repo', 'GitHub 更新仓库 (owner/repo)', 'haihaihailailo/openwrt-node-quality')
+				textField('update_repo', 'GitHub 更新仓库 (owner/repo)', 'haihaihailailo/openwrt-node-quality', 'haihaihailailo/openwrt-node-quality')
+			]),
+			E('div', { 'class': 'nq-section-title' }, [
+				E('span', {}, '下载测速与三维综合权重'),
+				E('small', {}, '三项权重自动按比例归一化，AI 组仍坚守 8 档纯净度第一')
+			]),
+			E('div', { 'class': 'nq-form-grid' }, [
+				spEnabledField,
+				spUrlField,
+				spTopKField,
+				spMaxSecsField,
+				spMaxMbField,
+				spManSecsField,
+				spManMbField,
+				spTtlField,
+				wPurityField,
+				wDelayField,
+				wSpeedField,
+				stickyField,
+				minMbpsField
 			]),
 			E('div', { 'class': 'nq-actions' }, [saveBtn]),
 			msgBox

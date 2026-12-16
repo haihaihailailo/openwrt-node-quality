@@ -2,10 +2,11 @@ use crate::config::{
     atomic_write, load_config, save_config, AppConfig, Paths, RegionStrategy, PROBE_BASE_PORT,
     PROBE_SLOTS,
 };
-use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open};
+use crate::mihomo::{active_profile_from_uci, clash_pid, is_loopback_port_open, MihomoClient};
 use crate::model::OrderDocument;
 use crate::runner::read_state;
 use crate::sandbox::{discover_available_profiles, validate_profile_name};
+use crate::speedtest::{discover_active_group_choices, read_speedtest_state};
 use crate::updater::{
     check_github_release, detect_opkg_arch, read_update_state, DEFAULT_UPDATE_LOCK,
     DEFAULT_UPDATE_REPO,
@@ -74,9 +75,22 @@ pub fn handle_rpc_list() {
             "cache_prune_days": 7,
             "max_cache_entries": 2000,
             "delay_penalty_ms": 1500,
-            "region_strategy": "latency_first",
+            "region_strategy": "weighted_fallback",
             "region_delay_gap_ms": 50,
             "region_delay_ratio_pct": 180,
+            "speedtest_enabled": true,
+            "speedtest_url": "https://speed.cloudflare.com/__down?bytes=26214400",
+            "speedtest_top_k": 3,
+            "speedtest_max_secs": 3,
+            "speedtest_max_mb": 10,
+            "speedtest_manual_secs": 5,
+            "speedtest_manual_mb": 25,
+            "speed_cache_ttl_hours": 24,
+            "weight_purity": 25,
+            "weight_delay": 35,
+            "weight_speed": 40,
+            "sticky_score_margin": 5,
+            "speed_min_mbps": 15,
             "concurrency": 4,
             "min_valid_percent": 50,
             "auto_reload": true,
@@ -84,6 +98,13 @@ pub fn handle_rpc_list() {
             "max_log_bytes": 1048576,
             "update_repo": "owner/repo"
         },
+        "speedtest": {
+            "group": "节点选择",
+            "node": "",
+            "secs": 5,
+            "mb": 25
+        },
+        "speedtest_status": {},
         "check_update": {},
         "update_status": {},
         "apply_update": {
@@ -109,6 +130,8 @@ pub fn handle_rpc_call(method: &str, paths: &Paths) {
         "log" => rpc_log(paths, &args),
         "get_config" => rpc_get_config(paths),
         "set_config" => rpc_set_config(paths, &args),
+        "speedtest" => rpc_speedtest(paths, &args),
+        "speedtest_status" => rpc_speedtest_status(paths),
         "check_update" => rpc_check_update(paths),
         "update_status" => rpc_update_status(),
         "apply_update" => rpc_apply_update(&args),
@@ -130,9 +153,15 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
         .and_then(|v| v.as_object().map(|m| m.len()))
         .unwrap_or(0);
+    let speed_cache_entries = fs::read_to_string(paths.speed_cache_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
+        .and_then(|v| v.as_object().map(|m| m.len()))
+        .unwrap_or(0);
+    let speedtest_state = read_speedtest_state(paths);
     let log_bytes = fs::metadata(&paths.log_file).map(|m| m.len()).unwrap_or(0);
     let cfg_ok = load_config(paths);
-    let (enabled, cron_text, region_strategy, cfg_err) = match cfg_ok {
+    let (enabled, cron_text, region_strategy, speedtest_enabled, cfg_err) = match cfg_ok {
         Ok(c) => (
             c.enabled,
             if c.cron_enabled {
@@ -141,9 +170,16 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
                 "已关闭".into()
             },
             c.region_strategy.as_str().to_string(),
+            c.speedtest_enabled,
             String::new(),
         ),
-        Err(e) => (false, "-".into(), RegionStrategy::default().as_str().to_string(), e),
+        Err(e) => (
+            false,
+            "-".into(),
+            RegionStrategy::default().as_str().to_string(),
+            true,
+            e,
+        ),
     };
 
     let available_count = discover_available_profiles(paths, &active_profile).len();
@@ -154,6 +190,7 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         "enabled": enabled,
         "cron": cron_text,
         "region_strategy": region_strategy,
+        "speedtest_enabled": speedtest_enabled,
         "config_error": cfg_err,
         "active_profile": active_profile,
         "available_profiles_count": available_count,
@@ -161,8 +198,10 @@ pub fn build_status_json(paths: &Paths) -> JsonValue {
         "clash_pid": pid,
         "ready_slots": ready_slots,
         "cache_entries": cache_entries,
+        "speed_cache_entries": speed_cache_entries,
         "log_bytes": log_bytes,
-        "state": state
+        "state": state,
+        "speedtest": speedtest_state
     })
 }
 
@@ -209,6 +248,7 @@ fn rpc_orders(paths: &Paths) -> JsonValue {
                     "stats": doc.stats,
                     "ai": doc.ai,
                     "regions": doc.regions,
+                    "region_orders": doc.region_orders,
                     "summary": doc.summary
                 }),
             );
@@ -401,7 +441,7 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
             None => {
                 return json!({
                     "ok": false,
-                    "error": format!("无效的普通地区组策略: {v}（可选 latency_first / balanced / purity_first）")
+                    "error": format!("无效的普通地区组策略: {v}（可选 weighted_fallback / latency_first / balanced / purity_first）")
                 });
             }
         }
@@ -411,6 +451,48 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
     }
     if let Some(v) = args.get("region_delay_ratio_pct").and_then(JsonValue::as_u64) {
         cfg.region_delay_ratio_pct = v.min(u32::MAX as u64) as u32;
+    }
+    if let Some(v) = args.get("speedtest_enabled").and_then(JsonValue::as_bool) {
+        cfg.speedtest_enabled = v;
+    }
+    if let Some(v) = args.get("speedtest_url").and_then(JsonValue::as_str) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            cfg.speedtest_url = trimmed.to_string();
+        }
+    }
+    if let Some(v) = args.get("speedtest_top_k").and_then(JsonValue::as_u64) {
+        cfg.speedtest_top_k = v as usize;
+    }
+    if let Some(v) = args.get("speedtest_max_secs").and_then(JsonValue::as_u64) {
+        cfg.speedtest_max_secs = v;
+    }
+    if let Some(v) = args.get("speedtest_max_mb").and_then(JsonValue::as_u64) {
+        cfg.speedtest_max_mb = v;
+    }
+    if let Some(v) = args.get("speedtest_manual_secs").and_then(JsonValue::as_u64) {
+        cfg.speedtest_manual_secs = v;
+    }
+    if let Some(v) = args.get("speedtest_manual_mb").and_then(JsonValue::as_u64) {
+        cfg.speedtest_manual_mb = v;
+    }
+    if let Some(v) = args.get("speed_cache_ttl_hours").and_then(JsonValue::as_u64) {
+        cfg.speed_cache_ttl_hours = v.min(u32::MAX as u64) as u32;
+    }
+    if let Some(v) = args.get("weight_purity").and_then(JsonValue::as_u64) {
+        cfg.weight_purity = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("weight_delay").and_then(JsonValue::as_u64) {
+        cfg.weight_delay = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("weight_speed").and_then(JsonValue::as_u64) {
+        cfg.weight_speed = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("sticky_score_margin").and_then(JsonValue::as_u64) {
+        cfg.sticky_score_margin = v.min(255) as u8;
+    }
+    if let Some(v) = args.get("speed_min_mbps").and_then(JsonValue::as_u64) {
+        cfg.speed_min_mbps = v.min(u32::MAX as u64) as u32;
     }
     if let Some(v) = args.get("concurrency").and_then(JsonValue::as_u64) {
         cfg.concurrency = v as usize;
@@ -443,6 +525,121 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
         "config": cfg,
         "cron_warning": cron_warn
     })
+}
+
+fn validate_target_label(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 256 {
+        return Err(format!("{label}名称长度不得超过 256 字符"));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{label}名称包含非法控制字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn rpc_speedtest_status(paths: &Paths) -> JsonValue {
+    let st = read_speedtest_state(paths);
+    let active_choices = MihomoClient::from_openclash_uci()
+        .ok()
+        .and_then(|c| c.fetch_proxies().ok())
+        .map(|root| discover_active_group_choices(&root))
+        .unwrap_or_default();
+    json!({
+        "ok": true,
+        "speedtest": st,
+        "active_choices": active_choices
+    })
+}
+
+fn rpc_speedtest(paths: &Paths, args: &JsonValue) -> JsonValue {
+    let run_st = read_state(paths);
+    if run_st.running || paths.lock_dir.exists() {
+        return json!({
+            "ok": true,
+            "started": false,
+            "message": "节点质量检测任务正在运行中，请等待完成后再测速"
+        });
+    }
+    let sp_st = read_speedtest_state(paths);
+    if sp_st.running || paths.speedtest_lock_dir().exists() {
+        return json!({
+            "ok": true,
+            "started": false,
+            "message": "已有手动测速任务正在执行中，请稍候"
+        });
+    }
+
+    let node = match args.get("node").and_then(JsonValue::as_str) {
+        Some(v) if !v.trim().is_empty() => match validate_target_label(v, "节点") {
+            Ok(s) => Some(s),
+            Err(e) => return json!({ "ok": false, "started": false, "error": e }),
+        },
+        _ => None,
+    };
+    let group = match args.get("group").and_then(JsonValue::as_str) {
+        Some(v) if !v.trim().is_empty() => match validate_target_label(v, "策略组") {
+            Ok(s) => Some(s),
+            Err(e) => return json!({ "ok": false, "started": false, "error": e }),
+        },
+        _ => None,
+    };
+    let secs = args
+        .get("secs")
+        .and_then(JsonValue::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(2, 15));
+    let mb = args
+        .get("mb")
+        .and_then(JsonValue::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(2, 100));
+
+    // 通过安全位置参数传递，严禁拼接任何用户字符串进入 shell 命令
+    let mut spawn_args: Vec<String> = vec![
+        "-c".into(),
+        "nohup \"$@\" >/dev/null 2>&1 &".into(),
+        "_".into(),
+        "/usr/bin/node-quality".into(),
+        "speedtest".into(),
+    ];
+    let display_target = if let Some(ref n) = node {
+        spawn_args.push("--node".into());
+        spawn_args.push(n.clone());
+        format!("节点「{n}」")
+    } else {
+        let g = group.as_deref().unwrap_or("节点选择").to_string();
+        spawn_args.push("--group".into());
+        spawn_args.push(g.clone());
+        format!("策略组「{g}」当前出口")
+    };
+    if let Some(s) = secs {
+        spawn_args.push("--secs".into());
+        spawn_args.push(s.to_string());
+    }
+    if let Some(m) = mb {
+        spawn_args.push("--mb".into());
+        spawn_args.push(m.to_string());
+    }
+
+    match Command::new("/bin/sh")
+        .args(&spawn_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => json!({
+            "ok": true,
+            "started": true,
+            "message": format!("已启动{display_target}测速（隔离探测槽执行，不影响当前上网）")
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "started": false,
+            "error": format!("启动测速任务失败: {e}")
+        }),
+    }
 }
 
 fn rpc_check_update(paths: &Paths) -> JsonValue {
@@ -523,26 +720,59 @@ mod tests {
         let bad_ratio = rpc_set_config(&paths, &json!({"region_delay_ratio_pct": 100}));
         assert_eq!(bad_ratio["ok"], json!(false));
 
+        let bad_url = rpc_set_config(&paths, &json!({"speedtest_url": "http://127.0.0.1:9090/test"}));
+        assert_eq!(bad_url["ok"], json!(false));
+
+        let bad_weights = rpc_set_config(&paths, &json!({
+            "weight_purity": 0,
+            "weight_delay": 0,
+            "weight_speed": 0
+        }));
+        assert_eq!(bad_weights["ok"], json!(false));
+
         let good = rpc_set_config(&paths, &json!({
             "cron_hour": 3,
             "cron_minute": 45,
             "concurrency": 4,
             "cron_all_profiles": true,
-            "region_strategy": "balanced",
+            "region_strategy": "weighted_fallback",
             "region_delay_gap_ms": 60,
-            "region_delay_ratio_pct": 200
+            "region_delay_ratio_pct": 200,
+            "speedtest_enabled": true,
+            "speedtest_top_k": 4,
+            "speedtest_max_secs": 4,
+            "speedtest_max_mb": 12,
+            "speedtest_manual_secs": 6,
+            "speedtest_manual_mb": 30,
+            "speed_cache_ttl_hours": 12,
+            "weight_purity": 20,
+            "weight_delay": 30,
+            "weight_speed": 50,
+            "sticky_score_margin": 6,
+            "speed_min_mbps": 20
         }));
         assert_eq!(good["ok"], json!(true));
         let loaded = rpc_get_config(&paths);
         assert_eq!(loaded["config"]["cron_hour"], json!(3));
         assert_eq!(loaded["config"]["cron_minute"], json!(45));
         assert_eq!(loaded["config"]["cron_all_profiles"], json!(true));
-        assert_eq!(loaded["config"]["region_strategy"], json!("balanced"));
+        assert_eq!(loaded["config"]["region_strategy"], json!("weighted_fallback"));
         assert_eq!(loaded["config"]["region_delay_gap_ms"], json!(60));
         assert_eq!(loaded["config"]["region_delay_ratio_pct"], json!(200));
+        assert_eq!(loaded["config"]["speedtest_top_k"], json!(4));
+        assert_eq!(loaded["config"]["speedtest_max_secs"], json!(4));
+        assert_eq!(loaded["config"]["speedtest_max_mb"], json!(12));
+        assert_eq!(loaded["config"]["weight_purity"], json!(20));
+        assert_eq!(loaded["config"]["weight_delay"], json!(30));
+        assert_eq!(loaded["config"]["weight_speed"], json!(50));
+        assert_eq!(loaded["config"]["sticky_score_margin"], json!(6));
+        assert_eq!(loaded["config"]["speed_min_mbps"], json!(20));
 
         let bad_trig = rpc_trigger(&paths, &json!({"profile": "../bad"}));
         assert_eq!(bad_trig["ok"], json!(false));
+
+        let bad_sp = rpc_speedtest(&paths, &json!({"node": "bad\nnode"}));
+        assert_eq!(bad_sp["ok"], json!(false));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

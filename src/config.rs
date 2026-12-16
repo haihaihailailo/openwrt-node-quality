@@ -9,12 +9,16 @@ pub const DEFAULT_OC_CONFIG_DIR: &str = "/etc/openclash/config";
 pub const DEFAULT_LOG_FILE: &str = "/tmp/node-quality.log";
 pub const DEFAULT_LOCK_DIR: &str = "/tmp/node-quality.lock";
 pub const DEFAULT_STATE_FILE: &str = "/tmp/node-quality-state.json";
+pub const DEFAULT_SPEEDTEST_LOCK_DIR: &str = "/tmp/node-quality-speedtest.lock";
+pub const DEFAULT_SPEEDTEST_STATE_FILE: &str = "/tmp/node-quality-speedtest.json";
 pub const PROBE_SLOTS: usize = 4;
 pub const PROBE_BASE_PORT: u16 = 17896; // 17896, 17897, 17898, 17899
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionStrategy {
+    /// 普通地区自动组按「纯净度 + 延迟 + 决赛圈实测速度」三维综合评分采用 Fallback 严格固定顺位（v1.4.0+ 默认）
+    WeightedFallback,
     /// 普通地区自动组保持原生低延迟 url-test，仅 AI 自动组按纯净度锁定
     LatencyFirst,
     /// 普通地区自动组按纯净度分层，但对相对同区最快明显高延迟的节点自动降档兜底
@@ -25,13 +29,14 @@ pub enum RegionStrategy {
 
 impl Default for RegionStrategy {
     fn default() -> Self {
-        Self::LatencyFirst
+        Self::WeightedFallback
     }
 }
 
 impl RegionStrategy {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::WeightedFallback => "weighted_fallback",
             Self::LatencyFirst => "latency_first",
             Self::Balanced => "balanced",
             Self::PurityFirst => "purity_first",
@@ -40,6 +45,7 @@ impl RegionStrategy {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "weighted_fallback" => Some(Self::WeightedFallback),
             "latency_first" => Some(Self::LatencyFirst),
             "balanced" => Some(Self::Balanced),
             "purity_first" => Some(Self::PurityFirst),
@@ -62,6 +68,19 @@ pub struct AppConfig {
     pub region_strategy: RegionStrategy,
     pub region_delay_gap_ms: u32,
     pub region_delay_ratio_pct: u32,
+    pub speedtest_enabled: bool,
+    pub speedtest_url: String,
+    pub speedtest_top_k: usize,
+    pub speedtest_max_secs: u64,
+    pub speedtest_max_mb: u64,
+    pub speedtest_manual_secs: u64,
+    pub speedtest_manual_mb: u64,
+    pub speed_cache_ttl_hours: u32,
+    pub weight_purity: u8,
+    pub weight_delay: u8,
+    pub weight_speed: u8,
+    pub sticky_score_margin: u8,
+    pub speed_min_mbps: u32,
     pub concurrency: usize,
     pub min_valid_percent: u8,
     pub auto_reload: bool,
@@ -81,9 +100,22 @@ impl Default for AppConfig {
             cache_prune_days: 7,
             max_cache_entries: 2000,
             delay_penalty_ms: 1500,
-            region_strategy: RegionStrategy::LatencyFirst,
+            region_strategy: RegionStrategy::WeightedFallback,
             region_delay_gap_ms: 50,
             region_delay_ratio_pct: 180,
+            speedtest_enabled: true,
+            speedtest_url: crate::speedtest::DEFAULT_SPEEDTEST_URL.to_string(),
+            speedtest_top_k: 3,
+            speedtest_max_secs: 3,
+            speedtest_max_mb: 10,
+            speedtest_manual_secs: 5,
+            speedtest_manual_mb: 25,
+            speed_cache_ttl_hours: 24,
+            weight_purity: 25,
+            weight_delay: 35,
+            weight_speed: 40,
+            sticky_score_margin: 5,
+            speed_min_mbps: 15,
             concurrency: 4,
             min_valid_percent: 50,
             auto_reload: true,
@@ -120,6 +152,39 @@ impl AppConfig {
         if !(110..=500).contains(&self.region_delay_ratio_pct) {
             return Err("region_delay_ratio_pct 必须在 110-500 之间".into());
         }
+        crate::speedtest::validate_speedtest_url(&self.speedtest_url)?;
+        if !(1..=6).contains(&self.speedtest_top_k) {
+            return Err("speedtest_top_k 必须在 1-6 之间".into());
+        }
+        if !(2..=15).contains(&self.speedtest_max_secs) {
+            return Err("speedtest_max_secs 必须在 2-15 之间".into());
+        }
+        if !(2..=50).contains(&self.speedtest_max_mb) {
+            return Err("speedtest_max_mb 必须在 2-50 之间".into());
+        }
+        if !(2..=15).contains(&self.speedtest_manual_secs) {
+            return Err("speedtest_manual_secs 必须在 2-15 之间".into());
+        }
+        if !(5..=100).contains(&self.speedtest_manual_mb) {
+            return Err("speedtest_manual_mb 必须在 5-100 之间".into());
+        }
+        if !(1..=168).contains(&self.speed_cache_ttl_hours) {
+            return Err("speed_cache_ttl_hours 必须在 1-168 之间".into());
+        }
+        if self.weight_purity > 100 || self.weight_delay > 100 || self.weight_speed > 100 {
+            return Err("纯净度/延迟/速度权重必须在 0-100 之间".into());
+        }
+        let weight_sum =
+            u16::from(self.weight_purity) + u16::from(self.weight_delay) + u16::from(self.weight_speed);
+        if weight_sum == 0 {
+            return Err("纯净度/延迟/速度三项权重之和必须大于 0".into());
+        }
+        if self.sticky_score_margin > 30 {
+            return Err("sticky_score_margin 必须在 0-30 之间".into());
+        }
+        if !(1..=200).contains(&self.speed_min_mbps) {
+            return Err("speed_min_mbps 必须在 1-200 之间".into());
+        }
         if !(1..=8).contains(&self.concurrency) {
             return Err("concurrency 必须在 1-8 之间".into());
         }
@@ -135,6 +200,10 @@ impl AppConfig {
 
     pub fn cache_ttl_secs(&self) -> u64 {
         u64::from(self.cache_ttl_hours) * 3600
+    }
+
+    pub fn speed_cache_ttl_secs(&self) -> u64 {
+        u64::from(self.speed_cache_ttl_hours) * 3600
     }
 
     pub fn cache_prune_secs(&self) -> u64 {
@@ -187,6 +256,22 @@ impl Paths {
 
     pub fn cache_file(&self) -> PathBuf {
         self.base_dir.join("ip_cache.json")
+    }
+
+    pub fn speed_cache_file(&self) -> PathBuf {
+        self.base_dir.join("speed_cache.json")
+    }
+
+    pub fn speedtest_state_file(&self) -> PathBuf {
+        std::env::var_os("NODE_QUALITY_SPEEDTEST_STATE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SPEEDTEST_STATE_FILE))
+    }
+
+    pub fn speedtest_lock_dir(&self) -> PathBuf {
+        std::env::var_os("NODE_QUALITY_SPEEDTEST_LOCK")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SPEEDTEST_LOCK_DIR))
     }
 
     pub fn orders_dir(&self) -> PathBuf {
@@ -308,12 +393,23 @@ mod tests {
     fn default_config_is_valid() {
         let cfg = AppConfig::default();
         assert!(cfg.validate().is_ok());
+        let packaged: AppConfig =
+            serde_json::from_str(include_str!("../openwrt/etc/openclash/node-quality/config.json"))
+                .expect("packaged config.json must deserialize cleanly");
+        assert_eq!(packaged, cfg, "packaged config.json must stay in sync with AppConfig::default()");
         assert_eq!(cfg.cron_hour, 4);
         assert_eq!(cfg.cron_minute, 30);
         assert_eq!(cfg.cache_ttl_hours, 72);
-        assert_eq!(cfg.region_strategy, RegionStrategy::LatencyFirst);
+        assert_eq!(cfg.region_strategy, RegionStrategy::WeightedFallback);
         assert_eq!(cfg.region_delay_gap_ms, 50);
         assert_eq!(cfg.region_delay_ratio_pct, 180);
+        assert!(cfg.speedtest_enabled);
+        assert_eq!(cfg.speedtest_top_k, 3);
+        assert_eq!(cfg.speedtest_max_secs, 3);
+        assert_eq!(cfg.speedtest_max_mb, 10);
+        assert_eq!(cfg.weight_purity, 25);
+        assert_eq!(cfg.weight_delay, 35);
+        assert_eq!(cfg.weight_speed, 40);
     }
 
     #[test]
@@ -323,9 +419,20 @@ mod tests {
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.cron_hour, 5);
         assert_eq!(cfg.delay_penalty_ms, 1200);
-        assert_eq!(cfg.region_strategy, RegionStrategy::LatencyFirst);
+        assert_eq!(cfg.region_strategy, RegionStrategy::WeightedFallback);
         assert_eq!(cfg.region_delay_gap_ms, 50);
         assert_eq!(cfg.region_delay_ratio_pct, 180);
+        assert!(cfg.speedtest_enabled);
+        assert_eq!(cfg.speedtest_top_k, 3);
+    }
+
+    #[test]
+    fn existing_v13_config_preserves_explicit_latency_first() {
+        let v13 = r#"{"enabled":true,"region_strategy":"latency_first"}"#;
+        let cfg: AppConfig = serde_json::from_str(v13).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.region_strategy, RegionStrategy::LatencyFirst);
+        assert!(cfg.speedtest_enabled);
     }
 
     #[test]
@@ -348,6 +455,20 @@ mod tests {
 
         cfg = AppConfig::default();
         cfg.region_delay_ratio_pct = 100;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.speedtest_url = "http://127.0.0.1/test".into();
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.weight_purity = 0;
+        cfg.weight_delay = 0;
+        cfg.weight_speed = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg = AppConfig::default();
+        cfg.speedtest_top_k = 0;
         assert!(cfg.validate().is_err());
     }
 

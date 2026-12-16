@@ -6,6 +6,7 @@ mod quality;
 mod rpc;
 mod runner;
 mod sandbox;
+mod speedtest;
 mod updater;
 
 use crate::config::{load_config, Paths};
@@ -17,7 +18,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
+        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n  node-quality speedtest [--group <策略组> | --node <节点名>] [--secs <秒>] [--mb <MB>]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -109,6 +110,92 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("node-quality run failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "speedtest" => {
+            let mut group: Option<String> = None;
+            let mut node: Option<String> = None;
+            let mut secs: Option<u64> = None;
+            let mut mb: Option<u64> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--group" => {
+                        if let Some(val) = args.get(i + 1) {
+                            group = Some(val.clone());
+                            i += 1;
+                        } else {
+                            eprintln!("--group 需要提供策略组名称");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    "--node" => {
+                        if let Some(val) = args.get(i + 1) {
+                            node = Some(val.clone());
+                            i += 1;
+                        } else {
+                            eprintln!("--node 需要提供节点名称");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    "--secs" => {
+                        if let Some(val) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
+                            secs = Some(val);
+                            i += 1;
+                        } else {
+                            eprintln!("--secs 需要提供正整数秒数");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    "--mb" => {
+                        if let Some(val) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
+                            mb = Some(val);
+                            i += 1;
+                        } else {
+                            eprintln!("--mb 需要提供正整数 MB 上限");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--group=") {
+                            group = Some(val.to_string());
+                        } else if let Some(val) = other.strip_prefix("--node=") {
+                            node = Some(val.to_string());
+                        } else if let Some(val) = other.strip_prefix("--secs=").and_then(|v| v.parse::<u64>().ok()) {
+                            secs = Some(val);
+                        } else if let Some(val) = other.strip_prefix("--mb=").and_then(|v| v.parse::<u64>().ok()) {
+                            mb = Some(val);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            match speedtest::run_manual_speedtest(
+                &paths,
+                group.as_deref(),
+                node.as_deref(),
+                secs,
+                mb,
+            ) {
+                Ok(st) => {
+                    let ok = st.result.as_ref().is_some_and(|r| r.ok);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
+                    );
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "error": e })
+                    );
                     ExitCode::FAILURE
                 }
             }

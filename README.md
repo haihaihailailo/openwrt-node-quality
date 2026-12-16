@@ -8,8 +8,9 @@
 - **纯 Rust 静态编译（`aarch64-unknown-linux-musl`）**：零系统库依赖，内置纯 Rust `rustls` TLS 1.3，不依赖路由器旧版 OpenSSL，兼容 OpenWrt 21.02 与 OpenWrt 24/25。
 - **多槽隔离并发探测**：对当前激活订阅自动注入 4 路仅回环 `127.0.0.1:17896..17899` 隔离探测入站与隐藏选择组，绝不干扰日常上网策略组。
 - **多订阅切换与隔离沙盒检测（v1.2.0+）**：自动发现 `/etc/openclash/config/` 下的全部订阅配置，在 LuCI 看板自由切换查看与检测任意订阅。检测**非当前激活订阅**时自动启动仅回环临时隔离沙盒 Mihomo（动态回环端口、继承主 OpenClash 绕过 GID 防止透明代理套娃、0 规则集、测完自动清理进程与临时目录），**全屋零断网、零常驻进程**。支持单订阅检测与一键「检测全部」，并支持将非 6 大地区节点归入「其他」分类统一展示。
-- **8 档统一纯净度模型与地区/AI 策略解耦（v1.3.0+）**：完整支持 6 源出口/质量判定（`ipLocate`、`ipApiIs`、`proxyCheck`、`ipQuery`、`ip-api.com`、多源出口 IP），按 `T1`（住宅纯净）→ `T2`（商宽/移动）→ `T3`（机房干净）→ `T4a/T4b/T4c` → `T5` → `T6` 分层，带 72h IP 共享缓存、AI 最高档粘性防飘 IP 与防震荡零重启指纹。`*-AI-自动` 始终锁定最高纯净度；普通地区自动组支持 3 种可配策略：**低延迟优先（默认 `latency_first`，保持 Mihomo 原生实时 `url-test` 不锁慢家宽）**、**均衡（`balanced`，同区高延迟自动降档兜底）**与**严格纯净度优先（`purity_first`）**。
-- **原生 LuCI 界面**：挂载在 **服务 → 节点质量**，复用路由器管理员登录认证，支持订阅切换、8 档质量看板、多条件筛选搜索、单订阅/全订阅检测与强制刷新、实时阶段与沙盒进度、参数设置、运行日志与 **GitHub Releases 在线检查更新 / SHA-256 校验一键更新**。
+- **8 档统一纯净度模型 + 决赛圈限流测速 + 三维加权优选（v1.4.0+）**：完整支持 6 源出口/质量判定（`ipLocate`、`ipApiIs`、`proxyCheck`、`ipQuery`、`ip-api.com`、多源出口 IP），按 `T1`（住宅纯净）→ `T2`（商宽/移动）→ `T3`（机房干净）→ `T4a/T4b/T4c` → `T5` → `T6` 分层，带 72h IP 共享缓存与 24h 速度缓存。巡检阶段先按延迟与纯净度筛选每地区前 `K` 名（默认 Top-3，自动必保上次冠军、延迟最快、最纯净与 AI 最高档前 2 名），经 4 路隔离槽流式限流下载测速（默认 3 秒 / 10 MB 封顶、零落盘、低速与断流自动重罚），按可配权重（默认纯净度 25 / 延迟 35 / 速度 40）计算三维综合分。`*-AI-自动` 始终坚守最高纯净度第一并在同档按速度优选；普通地区自动组支持 4 种策略：**综合评分固定顺位（默认 `weighted_fallback`，按三维综合分写入 `Fallback` 顺位并带冠军防震荡粘性）**、**低延迟优先（`latency_first`）**、**均衡降档（`balanced`）**与**严格纯净度优先（`purity_first`）**。
+- **按需单节点 / 当前出口测速（v1.4.0+）**：支持在 LuCI 顶栏一键测试当前「节点选择」或任意策略组实际落地的出口节点，或在节点明细表对单个节点直接测速；全程走独立回环探测槽流式限流，不干扰日常上网，结果实时写入速度缓存与看板。
+- **原生 LuCI 界面**：挂载在 **服务 → 节点质量**，复用路由器管理员登录认证，支持订阅切换、8 档质量与三维综合分看板、当前出口/单节点一键测速、多条件筛选搜索、单订阅/全订阅检测与强制刷新、实时阶段与沙盒进度、权重与测速参数设置、运行日志与 **GitHub Releases 在线检查更新 / SHA-256 校验一键更新**。
 - **自动发版**：推送 `v*` 标签后由 GitHub Actions 自动测试、交叉编译并发布 `.ipk` 与 `SHA256SUMS.txt` 至 Releases。
 
 ## 常用命令行（OpenWrt）
@@ -26,6 +27,12 @@ node-quality run --profile <订阅名>
 
 # 依次检测全部订阅（非当前订阅自动走隔离沙盒）
 node-quality run --all
+
+# 手动测试当前「节点选择」落地出口的实时下载速度（隔离探测槽执行）
+node-quality speedtest --group "节点选择"
+
+# 手动测试指定节点的实时下载速度（可选 --secs 5 --mb 25）
+node-quality speedtest --node "<节点名>" --secs 5 --mb 25
 
 # 检查/应用 GitHub Releases 在线更新
 node-quality update --check
@@ -51,6 +58,6 @@ python tools/build_ipk.py
 ## 安装与卸载（OpenWrt）
 
 ```sh
-opkg install /tmp/luci-app-node-quality_1.3.0-1_aarch64_cortex-a53.ipk
+opkg install /tmp/luci-app-node-quality_1.4.0-1_aarch64_cortex-a53.ipk
 opkg remove luci-app-node-quality
 ```
