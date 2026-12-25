@@ -101,7 +101,7 @@ var STAGE_MAP = {
 	query_quality: '6 源质量判定',
 	speedtest: '决赛圈测速',
 	scoring: '综合评分',
-	reloading: '重载 OpenClash',
+	reloading: '校验顺位与热重载',
 	error: '上次执行异常'
 };
 var REGION_STRATEGY_MAP = {
@@ -1593,7 +1593,7 @@ return view.extend({
 			E('div', { 'class': 'nq-form-grid' }, [
 				checkField('enabled', '启用节点质量动态优选'),
 				checkField('cron_enabled', '启用每日定时检测'),
-				checkField('auto_reload', '排序变更时自动重载 OpenClash'),
+				checkField('auto_reload', '优选顺位变化时自动热重载 OpenClash，失败不重启'),
 				checkField('cron_all_profiles', '每日定时检测全部订阅（非当前走隔离沙盒）'),
 				numField('cron_hour', '定时小时 (0-23)', 0, 23, 4),
 				numField('cron_minute', '定时分钟 (0-59)', 0, 59, 30),

@@ -350,9 +350,9 @@ fn rpc_trigger(paths: &Paths, args: &JsonValue) -> JsonValue {
 
     let msg = if all_profiles {
         if force_refresh {
-            "已启动全部订阅强制刷新任务（非当前订阅自动走隔离沙盒，主网零中断）".to_string()
+            "已启动全部订阅强制刷新任务（非当前订阅仅在隔离沙盒中检测）".to_string()
         } else {
-            "已启动全部订阅质量检测任务（非当前订阅自动走隔离沙盒，主网零中断）".to_string()
+            "已启动全部订阅质量检测任务（非当前订阅仅在隔离沙盒中检测）".to_string()
         }
     } else if let Some(ref p) = target_profile {
         let sandbox_hint = if !active.is_empty() && p != &active {

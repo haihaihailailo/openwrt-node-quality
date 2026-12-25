@@ -190,6 +190,19 @@ pub fn apply_quality_value(
     enabled: bool,
     region_strategy: RegionStrategy,
 ) -> Result<bool, String> {
+    apply_quality_with_tails(root, order, enabled, region_strategy, &HashSet::new())
+}
+
+// The normal overwrite hook runs before secondary policies are appended.
+// A live document can already contain them. In that case even a single
+// purity tier must remain ahead of, and never race, the secondary chain.
+pub(crate) fn apply_quality_with_tails(
+    root: &mut Value,
+    order: Option<&OrderDocument>,
+    enabled: bool,
+    region_strategy: RegionStrategy,
+    with_tail: &HashSet<&str>,
+) -> Result<bool, String> {
     let root_map = root
         .as_mapping_mut()
         .ok_or_else(|| "YAML 根节点必须是对象映射".to_string())?;
@@ -372,7 +385,9 @@ pub fn apply_quality_value(
                         }
                     }
 
-                    if active_tiers.len() >= 2 {
+                    if active_tiers.len() >= 2
+                        || (active_tiers.len() == 1 && with_tail.contains(gname.as_str()))
+                    {
                         let prefix = gname.strip_suffix("-自动").unwrap_or(&gname);
                         let interval = gm
                             .get(s_key("interval"))

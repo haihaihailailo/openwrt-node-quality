@@ -1,6 +1,6 @@
 [package]
 name = "node-quality"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 description = "OpenWrt OpenClash node IP purity, speedtest and weighted fallback optimizer"
 license = "MIT"

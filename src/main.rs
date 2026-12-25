@@ -5,6 +5,7 @@ mod mihomo;
 mod model;
 mod quality;
 mod rpc;
+mod reload;
 mod runner;
 mod sandbox;
 mod speedtest;
@@ -20,7 +21,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     eprintln!(
-        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n  node-quality speedtest [--group <策略组> | --node <节点名>] [--secs <秒>] [--mb <MB>] [--threads <1-8>]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
+        "node-quality {}\n用法:\n  node-quality run [--profile <名称> | --all] [--no-reload] [--force-refresh] [--force-reload]\n    --no-reload 仅更新报告。--force-reload 仅在允许自动热重载时生效，仍需通过安全检查。\n  node-quality speedtest [--group <策略组> | --node <节点名>] [--secs <秒>] [--mb <MB>] [--threads <1-8>]\n  node-quality profiles\n  node-quality hook <yaml_path> [profile_name]\n  node-quality update [--check | --apply [--force]]\n  node-quality rpc list | call <method>\n  node-quality status\n  node-quality sync-cron\n  node-quality version",
         env!("CARGO_PKG_VERSION")
     );
 }

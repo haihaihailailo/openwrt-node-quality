@@ -6,7 +6,7 @@ use crate::hook::load_order;
 use crate::mihomo::{active_profile_from_uci, MihomoClient, ProbeSlot};
 use crate::model::{
     build_order_document, select_speedtest_finalists, DiscoveredNode, IpQuality,
-    ProbeResult, RunState, ScoringPolicy, SpeedRunStats,
+    OrderDocument, ProbeResult, RunState, ScoringPolicy, SpeedRunStats,
 };
 use crate::quality::{build_proxied_agent, probe_exit_ip, probe_web, query_ip_quality_multi_source};
 use crate::sandbox::{
@@ -20,7 +20,7 @@ use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use crate::reload;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -42,8 +42,7 @@ struct SingleOutcome {
     valid_q: usize,
     total_q: usize,
     cache_hits: usize,
-    changed: bool,
-    is_active: bool,
+    reloaded: Option<bool>,
 }
 
 struct RunLock {
@@ -217,8 +216,7 @@ fn run_orchestrator(
     let is_batch = targets.len() > 1;
     let mut outcomes: Vec<SingleOutcome> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    let mut active_changed = false;
-    let mut active_tested = false;
+    let mut active_error = None;
 
     for (idx, target) in targets.iter().enumerate() {
         state.batch_index = idx + 1;
@@ -230,19 +228,14 @@ fn run_orchestrator(
         let is_active = !active_profile.is_empty() && target == &active_profile;
         let step_res = execute_one_profile(paths, cfg, opts, target, is_active, state);
         match step_res {
-            Ok(outcome) => {
-                if outcome.is_active {
-                    active_tested = true;
-                    if outcome.changed {
-                        active_changed = true;
-                    }
-                }
-                outcomes.push(outcome);
-            }
+            Ok(outcome) => outcomes.push(outcome),
             Err(err) => {
                 log(&format!("PROFILE_ERROR: profile={target} err={err}"));
                 if !is_batch {
                     return Err(err);
+                }
+                if is_active {
+                    active_error = Some(err.clone());
                 }
                 errors.push(format!("{target}: {err}"));
             }
@@ -255,44 +248,31 @@ fn run_orchestrator(
 
     let total_sec = (t0.elapsed().as_millis() as f64) / 1000.0;
 
-    // 仅当本次测到了当前激活订阅，且排序指纹变化（或 --force-reload）且允许重载时才重载 OpenClash
-    let should_reload =
-        active_tested && !opts.no_reload && cfg.auto_reload && (active_changed || opts.force_reload);
-
-    if should_reload {
-        state.stage = "reloading".into();
-        write_state(paths, state);
-        log("RELOADING: 当前激活订阅排序有变更，清除 OpenClash 快速启动缓存并重启生效...");
-        let _ = fs::remove_file("/tmp/openclash.change");
-        let status = Command::new("/etc/init.d/openclash")
-            .arg("restart")
-            .status()
-            .map_err(|e| format!("重启 OpenClash 失败: {e}"))?;
-        if !status.success() {
-            return Err(format!("OpenClash 重启返回非零退出码: {status}"));
-        }
+    if let Some(error) = active_error {
+        return Err(format!("当前订阅检测或热重载失败，其他订阅已完成 {} 项。{error}", outcomes.len()));
     }
+    let applied = outcomes.iter().find_map(|outcome| outcome.reloaded);
 
     if !is_batch {
         let o = &outcomes[0];
         let msg = if o.mode == "sandbox" {
             format!(
-                "沙盒检测完成 {} ({}/{}, 命中缓存 {}, 用时 {:.1}s, 主网零中断)",
+                "沙盒检测完成 {} ({}/{}, 命中缓存 {}, 用时 {:.1}s, 未加载到现网)",
                 o.profile, o.valid_q, o.total_q, o.cache_hits, total_sec
             )
-        } else if should_reload {
+        } else if applied == Some(true) {
             format!(
-                "完成并已重载生效 {} ({}/{}, 用时 {:.1}s)",
+                "已热重载并核实顺位 {} ({}/{}, 用时 {:.1}s)",
                 o.profile, o.valid_q, o.total_q, total_sec
             )
-        } else if opts.no_reload || !cfg.auto_reload {
+        } else if applied.is_none() {
             format!(
-                "完成 {} ({}/{}, 用时 {:.1}s, 未触发重启)",
+                "完成 {} ({}/{}, 用时 {:.1}s, 仅更新报告)",
                 o.profile, o.valid_q, o.total_q, total_sec
             )
         } else {
             format!(
-                "完成，指纹无变化零重启 ({}/{}, 命中缓存 {}, 用时 {:.1}s)",
+                "完成，现网顺位未变，跳过热重载 ({}/{}, 命中缓存 {}, 用时 {:.1}s)",
                 o.valid_q, o.total_q, o.cache_hits, total_sec
             )
         };
@@ -303,10 +283,10 @@ fn run_orchestrator(
         let tot_cnt = targets.len();
         let sum_valid: usize = outcomes.iter().map(|o| o.valid_q).sum();
         let sum_nodes: usize = outcomes.iter().map(|o| o.total_q).sum();
-        let reload_note = if should_reload {
-            "，已重载当前订阅"
-        } else {
-            "，主网零中断"
+        let reload_note = match applied {
+            Some(true) => "，当前订阅已热重载并核实",
+            Some(false) => "，现网顺位未变",
+            None => "，仅更新报告",
         };
         let err_note = if errors.is_empty() {
             String::new()
@@ -331,9 +311,12 @@ fn execute_one_profile(
 ) -> Result<SingleOutcome, String> {
     let log = |msg: &str| rotate_and_append_log(&paths.log_file, cfg.max_log_bytes, msg);
 
-    // 优先为当前激活订阅使用现网 4 槽热通道；若非当前订阅（或现网未就绪），自动启隔离沙盒
+    // A scheduled live activation must never publish a sandbox approximation.
     if is_active {
         if let Ok(client) = MihomoClient::from_openclash_uci() {
+            if client.profile_name != target_profile {
+                return Err("活动订阅已切换，取消本轮现网巡检".into());
+            }
             if let Ok(proxies_root) = client.fetch_proxies() {
                 let slots = client.discover_probe_slots(&proxies_root);
                 if !slots.is_empty() {
@@ -343,7 +326,12 @@ fn execute_one_profile(
                     if nodes.is_empty() {
                         return Err(format!("当前订阅 {target_profile} 未发现任何可测正式节点"));
                     }
-                    return run_with_client(
+                    let active = if reload::requested(cfg, opts.no_reload) {
+                        Some(reload::Active::capture(&client, paths, cfg, &proxies_root)?)
+                    } else {
+                        None
+                    };
+                    let measured = run_with_client(
                         paths,
                         cfg,
                         opts,
@@ -351,12 +339,17 @@ fn execute_one_profile(
                         Some(&proxies_root),
                         &nodes,
                         &slots,
-                        true,
                         "live",
                         state,
                     );
+                    // The probes use hidden selectors. Put them back even if measurement failed.
+                    restore_probe_slots(&client, &proxies_root, &slots)?;
+                    return finish_profile(paths, cfg, opts, state, measured?, active.as_ref());
                 }
             }
+        }
+        if reload::requested(cfg, opts.no_reload) {
+            return Err("活动内核或隔离检测槽未就绪，保留现网配置和原报告。可用 --no-reload 单独检测".into());
         }
         log(&format!(
             "FALLBACK_SANDBOX: 订阅 {target_profile} 现网探测槽未就绪，自动降级至隔离沙盒模式"
@@ -384,12 +377,74 @@ fn execute_one_profile(
         None,
         &nodes,
         &slots,
-        is_active,
         "sandbox",
         state,
-    );
-    // _sandbox 在此处自动 Drop：kill 临时内核并清理 /tmp/nq-sandbox-*
-    outcome
+    )?;
+    // A sandbox (even for the active subscription) must never load its config into the live core.
+    finish_profile(paths, cfg, opts, state, outcome, None)
+}
+
+fn restore_probe_slots(
+    client: &MihomoClient,
+    original: &JsonValue,
+    slots: &[ProbeSlot],
+) -> Result<(), String> {
+    if active_profile_from_uci().as_ref() != Some(&client.profile_name) {
+        return Err("巡检期间订阅已切换，不操作新订阅的检测槽".into());
+    }
+    let current = client.fetch_proxies()?;
+    let mut restored = true;
+    for slot in slots {
+        let name = &slot.group_name;
+        let group = &current["proxies"][name];
+        let prior = &original["proxies"][name];
+        let Some(saved) = prior["now"].as_str() else { continue };
+        if group["now"] != saved {
+            restored &= group["type"] == "Selector" && group["all"] == prior["all"]
+                && client.switch_group(name, saved);
+        }
+    }
+    if !restored {
+        return Err("无法恢复隔离检测槽，取消热重载".into());
+    }
+    Ok(())
+}
+
+fn finish_profile(
+    paths: &Paths,
+    cfg: &AppConfig,
+    opts: &RunOptions,
+    state: &mut RunState,
+    order: OrderDocument,
+    active: Option<&reload::Active<'_>>,
+) -> Result<SingleOutcome, String> {
+    let valid_q = order.stats.valid_quality;
+    let total_q = order.stats.total;
+    if active.is_some() {
+        if total_q == 0 || valid_q * 100 < total_q * usize::from(cfg.min_valid_percent) {
+            return Err("本轮有效率不足，保留现网配置和原报告".into());
+        }
+        state.stage = "reloading".into();
+        write_state(paths, state);
+    }
+    let reloaded = reload::publish(paths, cfg, &order, active, opts.force_reload)?;
+    let status = match reloaded {
+        Some(true) => "applied",
+        Some(false) => "unchanged",
+        None => "report_only",
+    };
+    rotate_and_append_log(&paths.log_file, cfg.max_log_bytes, &format!(
+        "ORDER_SAVED: {} mode={} hot_reload={status} elapsed={}ms",
+        paths.order_file(&order.profile).display(), state.mode, order.stats.elapsed_ms
+    ));
+    Ok(SingleOutcome {
+        profile: order.profile,
+        mode: state.mode.clone(),
+        valid_q,
+        total_q,
+        cache_hits: order.stats.cache_hits,
+        reloaded,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,10 +511,9 @@ fn run_with_client(
     proxies_root: Option<&JsonValue>,
     nodes: &[DiscoveredNode],
     slots: &[ProbeSlot],
-    is_active: bool,
     mode: &str,
     state: &mut RunState,
-) -> Result<SingleOutcome, String> {
+) -> Result<OrderDocument, String> {
     let t0 = Instant::now();
     let log = |msg: &str| rotate_and_append_log(&paths.log_file, cfg.max_log_bytes, msg);
     let profile = &client.profile_name;
@@ -957,35 +1011,7 @@ fn run_with_client(
         ));
     }
 
-    let changed = match &prev_order {
-        Some(po) => po.fingerprint != new_order.fingerprint,
-        None => true,
-    };
-
-    let order_bytes =
-        serde_json::to_vec(&new_order).map_err(|e| format!("序列化排序结果失败: {e}"))?;
-    if order_bytes.len() > crate::model::MAX_ORDER_BYTES {
-        return Err("排序报告超过 4 MiB，已保留原排序".into());
-    }
-    let target_order = paths.order_file(profile);
-    atomic_write(&target_order, &order_bytes)?;
-    log(&format!(
-        "ORDER_SAVED: {} mode={} changed={} total_elapsed={}ms",
-        target_order.display(),
-        mode,
-        changed,
-        t0.elapsed().as_millis()
-    ));
-
-    Ok(SingleOutcome {
-        profile: profile.clone(),
-        mode: mode.to_string(),
-        valid_q,
-        total_q,
-        cache_hits,
-        changed,
-        is_active,
-    })
+    Ok(new_order)
 }
 
 #[cfg(test)]

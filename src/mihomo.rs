@@ -25,7 +25,7 @@ pub struct MihomoClient {
     agent: Agent,
 }
 
-fn uci_get(key: &str) -> Option<String> {
+pub(crate) fn uci_get(key: &str) -> Option<String> {
     let out = Command::new("uci").args(["-q", "get", key]).output().ok()?;
     if !out.status.success() {
         return None;
@@ -39,16 +39,19 @@ fn uci_get(key: &str) -> Option<String> {
 }
 
 pub fn clash_pid() -> Option<String> {
-    let out = Command::new("pidof").arg("clash").output().ok()?;
-    if !out.status.success() {
-        return None;
+    // Depending on the launcher pidof reports the link or the executable.
+    let mut pid = None;
+    for name in ["clash", "clash_meta"] {
+        let out = Command::new("pidof").arg(name).output().ok()?;
+        for s in std::str::from_utf8(&out.stdout).ok()?.split_whitespace() {
+            let id = s.parse::<u32>().ok()?;
+            if id == 0 || pid.is_some_and(|prev| prev != id) {
+                return None;
+            }
+            pid = Some(id);
+        }
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    pid.map(|id| id.to_string())
 }
 
 pub fn active_profile_from_uci() -> Option<String> {
@@ -83,6 +86,8 @@ impl MihomoClient {
         proxy_auth: Option<String>,
     ) -> Self {
         let agent = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(12)))
             .http_status_as_error(false)
             .build()
@@ -95,6 +100,20 @@ impl MihomoClient {
             proxy_auth,
             agent,
         }
+    }
+
+    fn controller_config() -> Result<(String, String), String> {
+        let port = uci_get("openclash.config.cn_port").unwrap_or_else(|| "9090".into());
+        let port = port.parse::<u16>().ok().filter(|&p| p != 0)
+            .ok_or("OpenClash 控制端口无效")?;
+        let secret = uci_get("openclash.config.dashboard_password").unwrap_or_default();
+        Ok((format!("http://127.0.0.1:{port}"), secret))
+    }
+
+    pub(crate) fn matches_controller(&self) -> bool {
+        Self::controller_config().is_ok_and(|(url, secret)| {
+            self.base_url == url && self.auth_header == format!("Bearer {secret}")
+        })
     }
 
     pub fn from_openclash_uci() -> Result<Self, String> {
@@ -113,25 +132,32 @@ impl MihomoClient {
             .unwrap_or(fname)
             .to_string();
 
-        let port = uci_get("openclash.config.cn_port").unwrap_or_else(|| "9090".into());
-        let secret = uci_get("openclash.config.dashboard_password").unwrap_or_default();
+        let (url, secret) = Self::controller_config()?;
         let proxy_auth = read_proxy_auth_from_running_yaml(&cfg_path);
-
-        let agent = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(12)))
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
-
-        let client = Self {
-            base_url: format!("http://127.0.0.1:{port}"),
-            auth_header: format!("Bearer {secret}"),
-            profile_name,
-            proxy_auth,
-            agent,
-        };
+        let client = Self::from_endpoint(url, secret, profile_name, proxy_auth);
         client.check_controller()?;
         Ok(client)
+    }
+
+    // The only write to /configs is a non-forcing PUT. Do not follow redirects,
+    // expose the YAML in the request, or include controller response bodies in logs.
+    pub(crate) fn reload_path(&self, path: &Path) -> Result<u16, String> {
+        let local = self.base_url.strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.parse::<u16>().ok()).is_some_and(|p| p != 0);
+        if !local || !path.is_absolute() {
+            return Err("热重载只允许本机回环控制器及绝对路径".into());
+        }
+        let path = path.to_str().ok_or("运行配置路径编码无效")?;
+        let body = serde_json::json!({"path": path}).to_string();
+        let response = self.agent.put(format!("{}/configs?force=false", self.base_url))
+            .header("Authorization", &self.auth_header)
+            .header("Content-Type", "application/json")
+            .config()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .send(body.as_bytes())
+            .map_err(|_| "控制器热重载请求超时或连接失败")?;
+        Ok(response.status().as_u16())
     }
 
     pub fn check_controller(&self) -> Result<(), String> {
@@ -152,21 +178,29 @@ impl MihomoClient {
     }
 
     pub fn fetch_proxies(&self) -> Result<JsonValue, String> {
-        let url = format!("{}/proxies", self.base_url);
+        self.read_view("proxies")
+    }
+
+    pub(crate) fn fetch_config(&self) -> Result<JsonValue, String> {
+        self.read_view("configs")
+    }
+
+    fn read_view(&self, route: &str) -> Result<JsonValue, String> {
+        let url = format!("{}/{route}", self.base_url);
         let mut resp = self
             .agent
             .get(&url)
             .header("Authorization", &self.auth_header)
             .call()
-            .map_err(|e| format!("拉取 /proxies 失败: {e}"))?;
+            .map_err(|e| format!("拉取 /{route} 失败: {e}"))?;
         if resp.status().as_u16() != 200 {
-            return Err(format!("/proxies 返回 HTTP {}", resp.status().as_u16()));
+            return Err(format!("/{route} 返回 HTTP {}", resp.status().as_u16()));
         }
         let text = resp
             .body_mut()
             .read_to_string()
-            .map_err(|e| format!("读取 /proxies 响应失败: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("解析 /proxies JSON 失败: {e}"))
+            .map_err(|e| format!("读取 /{route} 响应失败: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("解析 /{route} JSON 失败: {e}"))
     }
 
     pub fn discover_probe_slots(&self, proxies_root: &JsonValue) -> Vec<ProbeSlot> {
