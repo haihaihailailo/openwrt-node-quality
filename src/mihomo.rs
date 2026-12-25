@@ -1,8 +1,8 @@
 use crate::config::{PROBE_BASE_PORT, PROBE_SLOTS};
 use crate::hook::{probe_group_name, probe_slot_port, PROBE_GROUP_PREFIX};
-use crate::model::{is_info_node, DiscoveredNode, TARGET_REGIONS};
+use crate::model::{is_info_node, quality_tier_region, DiscoveredNode, TARGET_REGIONS};
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpStream;
 use std::path::Path;
@@ -202,12 +202,48 @@ impl MihomoClient {
             return Vec::new();
         };
 
+        // The controller has already resolved provider filters. Only expand our
+        // own tier groups. A separate fallback chain is not a source of members.
+        let members_of = |name: &str, region: &str| {
+            let group = all_map.get(name)?;
+            if !matches!(group.get("type")?.as_str()?, "URLTest" | "Fallback") {
+                return None;
+            }
+            let mut members = HashSet::new();
+            for item in group.get("all")?.as_array()?.iter().filter_map(JsonValue::as_str) {
+                if quality_tier_region(item) == Some(region) {
+                    if let Some(tier) = all_map.get(item).filter(|v| v["type"] == "URLTest") {
+                        if let Some(list) = tier["all"].as_array() {
+                            members.extend(list.iter().filter_map(JsonValue::as_str));
+                        }
+                        continue;
+                    }
+                }
+                members.insert(item);
+            }
+            Some(members)
+        };
         let mut out = Vec::new();
-        let mut covered = std::collections::HashSet::new();
-        for spec in TARGET_REGIONS {
-            let Some(members) = all_map
-                .get(spec.manual_group)
-                .and_then(|g| g.get("all"))
+        let mut covered = HashSet::new();
+        // Discover paired groups from the running profile. A manual selector alone
+        // must never turn an unrelated application group into a regional fallback.
+        for (manual, group) in all_map {
+            if group.get("type").and_then(JsonValue::as_str) != Some("Selector") {
+                continue;
+            }
+            let Some(region) = manual.strip_suffix("节点").filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            let auto = format!("{region}-自动");
+            let ai = format!("{region}-AI-自动");
+            let regular = members_of(&auto, region);
+            let ai_members = members_of(&ai, region);
+            if regular.is_none() && ai_members.is_none()
+                && !TARGET_REGIONS.iter().any(|s| s.manual_group == manual)
+            {
+                continue;
+            }
+            let Some(members) = group.get("all")
                 .and_then(JsonValue::as_array)
             else {
                 continue;
@@ -237,16 +273,20 @@ impl MihomoClient {
             for nm in chosen {
                 covered.insert(nm.clone());
                 out.push(DiscoveredNode {
-                    region: spec.region.to_string(),
-                    manual_group: spec.manual_group.to_string(),
-                    auto_group: spec.auto_group.to_string(),
-                    ai_group: spec.ai_group.map(ToString::to_string),
+                    region: region.to_string(),
+                    manual_group: manual.clone(),
+                    auto_group: if regular.as_ref().is_some_and(|s| s.contains(nm.as_str())) {
+                        auto.clone()
+                    } else {
+                        String::new()
+                    },
+                    ai_group: ai_members.as_ref().filter(|s| s.contains(nm.as_str())).map(|_| ai.clone()),
                     name: nm,
                 });
             }
         }
 
-        // 兜底发现未归入 6 大核心地区的有效叶节点（如自建泰国、欧洲节点等），展示在质量看板「其他」分类中
+        // 未归入地区组的有效叶节点也参与历史统计，保留在「其他」分类。
         let mut other_real: Vec<String> = Vec::new();
         for (nm, obj) in all_map {
             if covered.contains(nm) || nm == "DIRECT" || nm == "REJECT" || nm == "GLOBAL" || is_info_node(nm) {
@@ -327,10 +367,8 @@ impl MihomoClient {
                 return out;
             }
             for (k, v) in map {
-                if let Some(ms) = v.as_u64() {
-                    if ms > 0 {
-                        out.insert(k, ms as u32);
-                    }
+                if let Some(ms) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    out.insert(k, ms);
                 }
             }
         }
@@ -341,29 +379,36 @@ impl MihomoClient {
         &self,
         node_name: &str,
         test_url: &str,
+        expected: Option<u16>,
         timeout_ms: u32,
     ) -> Option<u32> {
         let enc_n = urlencoding::encode(node_name);
         let enc_u = urlencoding::encode(test_url);
-        let url = format!(
+        let mut url = format!(
             "{}/proxies/{}/delay?url={}&timeout={}",
             self.base_url, enc_n, enc_u, timeout_ms
         );
+        if let Some(code) = expected {
+            url.push_str(&format!("&expected={code}"));
+        }
         let mut resp = self
             .agent
             .get(&url)
             .header("Authorization", &self.auth_header)
             .call()
             .ok()?;
-        if resp.status().as_u16() != 200 {
-            return None;
+        match resp.status().as_u16() {
+            200 => {}
+            // The local Mihomo endpoint returns these for a failed URL
+            // test or timeout. A missing node or controller error is unmeasured.
+            503 | 504 => return Some(0),
+            _ => return None,
         }
         let text = resp.body_mut().read_to_string().ok()?;
         let v: JsonValue = serde_json::from_str(&text).ok()?;
         v.get("delay")
             .and_then(JsonValue::as_u64)
-            .filter(|&d| d > 0)
-            .map(|d| d as u32)
+            .and_then(|d| u32::try_from(d).ok())
     }
 
     pub fn switch_group(&self, group_name: &str, target_node: &str) -> bool {
@@ -405,4 +450,259 @@ impl MihomoClient {
 pub fn is_loopback_port_open(port: u16) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::config::RegionStrategy;
+    use crate::model::{build_order_document, ScoringPolicy, SpeedRunStats};
+
+    #[test]
+    fn arbitrary_region_is_discovered_and_applied_in_both_modes() {
+        let client = MihomoClient::from_endpoint("http://127.0.0.1:1".into(), "test".into(), "p".into(), None);
+        let root = serde_json::json!({"proxies":{
+            "云外节点":{"type":"Selector","all":["line-a","line-b","DIRECT"]},
+            "云外-自动":{"type":"URLTest","all":["line-a","line-b"]},
+            "云外-AI-自动":{"type":"Fallback","all":["line-b","line-a"]},
+            "服务-自动":{"type":"Selector","all":["line-a","line-b"]},
+            "line-a":{"type":"Test"}, "line-b":{"type":"Test"}, "unpaired":{"type":"Test"}
+        }});
+        let found = client.discover_target_nodes(&root);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].auto_group, "云外-自动");
+        assert_eq!(found[1].ai_group.as_deref(), Some("云外-AI-自动"));
+        assert!(found[2].auto_group.is_empty());
+        let yaml = r#"
+proxies:
+  - { name: line-a, type: test }
+  - { name: line-b, type: test }
+proxy-groups:
+  - { name: 云外节点, type: select, proxies: [line-a, line-b] }
+  - { name: 云外-自动, type: url-test, proxies: [line-a, line-b] }
+  - { name: 云外-AI-自动, type: fallback, proxies: [line-b, line-a] }
+  - { name: 服务-自动, type: select, proxies: [line-a, line-b] }
+"#;
+        let (_,sandbox) = crate::sandbox::prepare_sandbox_yaml(yaml, 12345, "test", &[12346]).unwrap();
+        assert_eq!(sandbox[0].auto_group, "云外-自动");
+        assert_eq!(sandbox[1].ai_group.as_deref(), Some("云外-AI-自动"));
+        let mut order = build_order_document("p","now".into(),&found,&HashMap::new(),&HashMap::new(),None,
+            ScoringPolicy::default(),0,0,0,0,SpeedRunStats::default());
+        order.region_orders.get_mut("云外-自动").unwrap().reverse();
+        let mut parsed:serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        for _ in 0..2 {
+            crate::hook::apply_quality_value(&mut parsed, Some(&order), true, RegionStrategy::WeightedFallback).unwrap();
+            let groups = &parsed["proxy-groups"];
+            assert_eq!(groups[0]["type"], "select");
+            assert_eq!(groups[1]["type"], "fallback");
+            assert_eq!(groups[1]["proxies"][0], "line-b");
+            assert_eq!(groups[2]["proxies"][0], "line-a");
+            assert_eq!(groups[3]["type"], "select");
+        }
+    }
+
+    const LIMITED_GROUPS: &str = r#"
+proxies:
+  - { name: a, type: test }
+  - { name: b, type: test }
+  - { name: c, type: test }
+  - { name: d, type: test }
+proxy-groups:
+  - { name: 云外节点, type: select, proxies: [a, b, c, d] }
+  - { name: 云外-自动, type: url-test, proxies: [a, b] }
+  - { name: 云外-AI-自动, type: fallback, proxies: [b] }
+"#;
+
+    fn limited_live() -> Vec<DiscoveredNode> {
+        let client = MihomoClient::from_endpoint(
+            "http://127.0.0.1:1".into(), "test".into(), "p".into(), None,
+        );
+        let root = serde_json::json!({"proxies":{
+            "云外节点":{"type":"Selector","all":["a","b","c","d"]},
+            "云外-自动":{"type":"Fallback","all":["云外-质量-T1","其他分组"]},
+            "云外-质量-T1":{"type":"URLTest","all":["a","b"]},
+            "其他分组":{"type":"URLTest","all":["c"]},
+            "云外-AI-自动":{"type":"Fallback","all":["b"]},
+            "a":{"type":"Test"}, "b":{"type":"Test"}, "c":{"type":"Test"}, "d":{"type":"Test"}
+        }});
+        client.discover_target_nodes(&root)
+    }
+
+    fn check_subsets(found: &[DiscoveredNode]) {
+        assert_eq!(found.len(), 4);
+        let auto: Vec<_> = found.iter().filter(|n| !n.auto_group.is_empty())
+            .map(|n| n.name.as_str()).collect();
+        let ai: Vec<_> = found.iter().filter(|n| n.ai_group.is_some())
+            .map(|n| n.name.as_str()).collect();
+        assert_eq!(auto, ["a", "b"]);
+        assert_eq!(ai, ["b"]);
+    }
+
+    #[test]
+    fn regression_live_uses_real_members_and_only_its_own_tiers() {
+        check_subsets(&limited_live());
+    }
+
+    #[test]
+    fn regression_sandbox_keeps_manual_only_nodes_out_of_rankings() {
+        let (_, nodes) = crate::sandbox::prepare_sandbox_yaml(
+            LIMITED_GROUPS, 12345, "test", &[12346],
+        ).unwrap();
+        check_subsets(&nodes);
+    }
+
+    fn stale_order() -> crate::model::OrderDocument {
+        let mut order = build_order_document(
+            "p", "now".into(), &limited_live(), &HashMap::new(), &HashMap::new(),
+            None, ScoringPolicy::default(), 0, 0, 0, 0, SpeedRunStats::default(),
+        );
+        let stale: Vec<String> = ["c", "b", "a"].into_iter().map(String::from).collect();
+        order.region_orders.insert("云外-自动".into(), stale.clone());
+        order.ai.insert("云外-AI-自动".into(), stale);
+        order.regions.insert("云外-自动".into(), vec![
+            crate::model::TierGroup { tier: "T1".into(), rank: 1, nodes: vec!["b".into(), "a".into()] },
+            crate::model::TierGroup { tier: "T3".into(), rank: 3, nodes: vec!["c".into()] },
+        ]);
+        order
+    }
+
+    #[test]
+    fn regression_hook_restricts_old_report_and_preserves_new_members() {
+        let order = stale_order();
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(
+            &LIMITED_GROUPS.replace("proxies: [a, b]", "proxies: [a, b, d]"),
+        ).unwrap();
+        let manual = yaml["proxy-groups"][0].clone();
+        for _ in 0..2 {
+            crate::hook::apply_quality_value(
+                &mut yaml, Some(&order), true, RegionStrategy::WeightedFallback,
+            ).unwrap();
+            let groups = &yaml["proxy-groups"];
+            assert_eq!(groups[0], manual);
+            assert_eq!(groups[1]["proxies"], serde_yaml::to_value(["b", "a", "d"]).unwrap());
+            assert_eq!(groups[2]["proxies"], serde_yaml::to_value(["b"]).unwrap());
+        }
+    }
+
+    #[test]
+    fn regression_lost_report_restores_all_dynamic_tier_members() {
+        let order = stale_order();
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(
+            &LIMITED_GROUPS.replace("proxies: [a, b]", "proxies: [a, b, c]"),
+        ).unwrap();
+        crate::hook::apply_quality_value(
+            &mut yaml, Some(&order), true, RegionStrategy::PurityFirst,
+        ).unwrap();
+        assert_eq!(yaml["proxy-groups"][1]["proxies"][0], "云外-质量-T1");
+        for enabled in [false, true] {
+            let mut restored = yaml.clone();
+            for _ in 0..2 {
+                crate::hook::apply_quality_value(
+                    &mut restored, None, enabled, RegionStrategy::PurityFirst,
+                ).unwrap();
+                let group = &restored["proxy-groups"][1];
+                assert_eq!(group["type"], "url-test");
+                assert_eq!(group["proxies"], serde_yaml::to_value(["b", "a", "c"]).unwrap());
+                assert!(!serde_yaml::to_string(&restored).unwrap().contains("云外-质量-"));
+            }
+        }
+    }
+
+    #[test]
+    fn regression_hook_preserves_user_groups_and_mixed_fallbacks() {
+        let order = stale_order();
+        let yaml = format!("{}  - {{name: 云外-质量-自选, type: select, proxies: [a]}}\n",
+            LIMITED_GROUPS.replace("fallback, proxies: [b]", "fallback, proxies: [b, 云外-质量-自选]"));
+        let mut root: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let original = root["proxy-groups"].clone();
+        crate::hook::apply_quality_value(
+            &mut root, Some(&order), true, RegionStrategy::WeightedFallback,
+        ).unwrap();
+        assert_eq!(root["proxy-groups"][2], original[2]);
+        assert_eq!(root["proxy-groups"][3], original[3]);
+    }
+
+    #[test]
+    fn regression_hook_refuses_to_overwrite_reserved_name_in_use() {
+        let order = stale_order();
+        let mut yaml = LIMITED_GROUPS.replace("proxies: [a, b]", "proxies: [a, b, c]");
+        yaml.push_str("  - {name: 云外-质量-T1, type: select, proxies: [a]}\n");
+        let mut root: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let original = root["proxy-groups"].clone();
+        assert!(crate::hook::apply_quality_value(
+            &mut root, Some(&order), true, RegionStrategy::PurityFirst,
+        ).is_err());
+        assert_eq!(root["proxy-groups"], original);
+    }
+
+    #[test]
+    fn regression_exclusions_survive_flat_and_tiered_rewrites() {
+        let order = stale_order();
+        let yaml = LIMITED_GROUPS
+            .replace("url-test, proxies: [a, b]", "url-test, exclude-filter: 'd', proxies: [a, b, c, d]")
+            .replace("fallback, proxies: [b]", "fallback, exclude-filter: 'c', proxies: [b, c]");
+        for strategy in [RegionStrategy::WeightedFallback, RegionStrategy::PurityFirst] {
+            let mut parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            crate::hook::apply_quality_value(&mut parsed, Some(&order), true, strategy).unwrap();
+            let groups = &parsed["proxy-groups"];
+            assert_eq!(groups[1]["exclude-filter"], "d");
+            assert_eq!(groups[2]["exclude-filter"], "c");
+            assert_eq!(groups[2]["proxies"], serde_yaml::to_value(["b"]).unwrap());
+            assert!(!groups[1]["proxies"].as_sequence().unwrap().iter().any(|v| v == "d"));
+            if strategy == RegionStrategy::PurityFirst {
+                assert_eq!(groups[3]["name"], "云外-质量-T1");
+                assert_eq!(groups[3]["exclude-filter"], "d");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_recover_tiers_without_racing_against_backup() {
+        let order = stale_order();
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(
+            &LIMITED_GROUPS.replace("proxies: [a, b]", "proxies: [a, b, c]"),
+        ).unwrap();
+        crate::hook::apply_quality_value(
+            &mut yaml, Some(&order), true, RegionStrategy::PurityFirst,
+        ).unwrap();
+        yaml["proxy-groups"][1]["proxies"].as_sequence_mut().unwrap()
+            .push(serde_yaml::Value::String("备用".into()));
+        yaml["proxy-groups"].as_sequence_mut().unwrap().push(
+            serde_yaml::from_str("{name: 备用, type: url-test, proxies: [d]}").unwrap(),
+        );
+        for enabled in [false, true] {
+            let mut restored = yaml.clone();
+            crate::hook::apply_quality_value(
+                &mut restored, None, enabled, RegionStrategy::PurityFirst,
+            ).unwrap();
+            let group = &restored["proxy-groups"][1];
+            assert_eq!(group["type"], "fallback");
+            assert_eq!(group["proxies"], serde_yaml::to_value(["b", "a", "c", "备用"]).unwrap());
+        }
+    }
+
+    #[test]
+    fn regression_filtered_groups_reject_members_from_stale_reports() {
+        let order = stale_order();
+        let input = LIMITED_GROUPS
+            .replace("url-test, proxies: [a, b]", "url-test, include-all: true, filter: '(?i)^(?!c)[ab]$'")
+            .replace("fallback, proxies: [b]", "fallback, include-all: true, filter: '(?<!a)^b$'");
+        let (_, nodes) = crate::sandbox::prepare_sandbox_yaml(
+            &input, 12345, "test", &[12346],
+        ).unwrap();
+        check_subsets(&nodes);
+        let mut root: serde_yaml::Value = serde_yaml::from_str(&input).unwrap();
+        crate::hook::apply_quality_value(
+            &mut root, Some(&order), true, RegionStrategy::WeightedFallback,
+        ).unwrap();
+        assert_eq!(root["proxy-groups"][1]["proxies"], serde_yaml::to_value(["b", "a"]).unwrap());
+        assert_eq!(root["proxy-groups"][2]["proxies"], serde_yaml::to_value(["b"]).unwrap());
+        let unsupported = input.replace("(?<!a)^b$", "(");
+        let mut root: serde_yaml::Value = serde_yaml::from_str(&unsupported).unwrap();
+        let original = root["proxy-groups"][2].clone();
+        crate::hook::apply_quality_value(
+            &mut root, Some(&order), true, RegionStrategy::WeightedFallback,
+        ).unwrap();
+        assert_eq!(root["proxy-groups"][2], original);
+    }
 }

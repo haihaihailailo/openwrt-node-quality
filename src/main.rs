@@ -1,5 +1,6 @@
 mod config;
 mod hook;
+mod membership;
 mod mihomo;
 mod model;
 mod quality;
@@ -7,6 +8,7 @@ mod rpc;
 mod runner;
 mod sandbox;
 mod speedtest;
+mod stability;
 mod updater;
 
 use crate::config::{load_config, Paths};

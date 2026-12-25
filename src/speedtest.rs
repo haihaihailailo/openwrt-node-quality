@@ -813,8 +813,10 @@ pub fn run_manual_speedtest(
                     }
                 }
                 if touched {
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-                        let _ = atomic_write(&paths.order_file(&client.profile_name), &bytes);
+                    if let Ok(bytes) = serde_json::to_vec(&doc) {
+                        if bytes.len() <= crate::model::MAX_ORDER_BYTES {
+                            let _ = atomic_write(&paths.order_file(&client.profile_name), &bytes);
+                        }
                     }
                 }
             }

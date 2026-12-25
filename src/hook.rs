@@ -1,7 +1,7 @@
 use crate::config::{atomic_write, load_config, Paths, RegionStrategy, PROBE_BASE_PORT, PROBE_SLOTS};
-use crate::model::{OrderDocument, AI_GROUPS, REGION_AUTO_GROUPS};
+use crate::model::{quality_tier_region, OrderDocument, AI_GROUPS, REGION_AUTO_GROUPS};
 use serde_yaml::{Mapping, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -84,72 +84,103 @@ pub fn load_order(paths: &Paths, profile_name: &str) -> Option<OrderDocument> {
         return None;
     }
     let raw = fs::read_to_string(&p).ok()?;
-    serde_json::from_str::<OrderDocument>(&raw).ok()
+    serde_json::from_str::<OrderDocument>(&raw).ok().filter(|doc| doc.profile == profile_name)
 }
 
-fn group_refs_hidden_quality_tier(gm: &Mapping) -> bool {
-    gm.get(s_key("proxies"))
-        .and_then(Value::as_sequence)
-        .is_some_and(|seq| {
-            seq.iter()
-                .filter_map(Value::as_str)
-                .any(|nm| nm.contains("-质量-"))
-        })
+// Recover the leaf lists from the YAML itself before removing any generated
+// group. A report can be missing, stale, or belong to another profile.
+pub(crate) fn expand_quality_tiers(
+    groups: &mut Vec<Value>,
+    leaf_names: &HashSet<String>,
+) -> Result<(), String> {
+    let mut tiers = HashMap::new();
+    for g in groups.iter().filter_map(Value::as_mapping) {
+        let Some(name) = str_val(g, "name") else { continue };
+        if quality_tier_region(name).is_some()
+            && str_val(g, "type") == Some("url-test")
+            && g.get("hidden").and_then(Value::as_bool) == Some(true)
+            && str_val(g, "empty-fallback") == Some("REJECT")
+        {
+            if let Some(nodes) = g.get("proxies").and_then(Value::as_sequence) {
+                tiers.insert(name.to_string(), nodes.clone());
+            }
+        }
+    }
+    if tiers.is_empty() {
+        return Ok(());
+    }
+
+    let mut used = HashSet::new();
+    for gm in groups.iter_mut().filter_map(Value::as_mapping_mut) {
+        let Some(region) = str_val(gm, "name").and_then(|n| n.strip_suffix("-自动")) else {
+            continue;
+        };
+        if str_val(gm, "type") != Some("fallback") {
+            continue;
+        }
+        let Some(list) = gm.get("proxies").and_then(Value::as_sequence) else { continue };
+        let mut flat = Vec::new();
+        let mut expanded = false;
+        for item in list {
+            if let Some(key) = item.as_str().filter(|n| quality_tier_region(n) == Some(region)) {
+                if let Some(members) = tiers.get(key) {
+                    if members.is_empty() {
+                        return Err(format!("质量分组 {key} 为空，保留原配置"));
+                    }
+                    used.insert(key.to_string());
+                    flat.extend_from_slice(members);
+                    expanded = true;
+                    continue;
+                }
+            }
+            flat.push(item.clone());
+        }
+        if expanded {
+            gm.insert(s_key("proxies"), Value::Sequence(flat));
+            restore_flat_url_test(gm, leaf_names);
+        }
+    }
+    // Never remove a helper still used by another policy.
+    for group in groups.iter() {
+        if let Some(seq) = group.get("proxies").and_then(Value::as_sequence) {
+            for key in seq.iter().filter_map(Value::as_str) {
+                if used.contains(key) {
+                    return Err(format!("质量分组 {key} 仍被其他策略引用，保留原配置"));
+                }
+            }
+        }
+    }
+    groups.retain(|g| !g.get("name").and_then(Value::as_str).is_some_and(|n| used.contains(n)));
+    Ok(())
 }
 
-fn group_managed_as_quality_fallback(gm: &Mapping) -> bool {
-    group_refs_hidden_quality_tier(gm)
-        || (str_val(gm, "type") == Some("fallback") && gm.get(s_key("include-all")).is_none())
+fn restore_flat_url_test(gm: &mut Mapping, leaf_names: &HashSet<String>) {
+    let flat = gm.get("proxies").and_then(Value::as_sequence).is_some_and(|list| {
+        list.iter().all(|v| v.as_str().is_some_and(|n| leaf_names.contains(n)))
+    });
+    // A mixed failover chain must never turn into a race against its backup.
+    if flat && str_val(gm, "type") == Some("fallback") && gm.get("include-all").is_none()
+        && !gm.contains_key("use")
+    {
+        gm.insert(s_key("type"), Value::String("url-test".into()));
+        gm.insert(s_key("tolerance"), Value::Number(80.into()));
+        gm.insert(s_key("lazy"), Value::Bool(true));
+        gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
+    }
 }
 
-fn restore_flat_url_test_if_tiered(
-    gm: &mut Mapping,
-    order: Option<&OrderDocument>,
-    gname: &str,
-    node_set: &HashSet<String>,
+// A stale report can rank existing members, never add a removed node or drop
+// an untested new one. The latter stay at the tail in declaration order.
+fn append_unranked(
+    group: &Mapping,
+    seen: &HashSet<String>,
+    allowed: &HashSet<String>,
+    output: &mut Vec<Value>,
 ) {
-    if !group_managed_as_quality_fallback(gm) {
-        return;
-    }
-    let mut flat: Vec<Value> = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(ordered) = order.and_then(|o| o.region_orders.get(gname)) {
-        for n in ordered {
-            if node_set.contains(n) && seen.insert(n.clone()) {
-                flat.push(Value::String(n.clone()));
-            }
-        }
-    }
-    if flat.is_empty() {
-        if let Some(tiers_raw) = order.and_then(|o| o.regions.get(gname)) {
-            for td in tiers_raw {
-                for n in &td.nodes {
-                    if node_set.contains(n) && seen.insert(n.clone()) {
-                        flat.push(Value::String(n.clone()));
-                    }
-                }
-            }
-        }
-    }
-    if flat.is_empty() {
-        if let Some(seq) = gm.get(s_key("proxies")).and_then(Value::as_sequence) {
-            for item in seq {
-                if let Some(s) = item.as_str() {
-                    if !s.contains("-质量-") && node_set.contains(s) && seen.insert(s.to_string()) {
-                        flat.push(Value::String(s.to_string()));
-                    }
-                }
-            }
-        }
-    }
-    gm.insert(s_key("type"), Value::String("url-test".into()));
-    gm.insert(s_key("tolerance"), Value::Number(80.into()));
-    gm.insert(s_key("lazy"), Value::Bool(true));
-    gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
-    if !flat.is_empty() {
-        gm.insert(s_key("proxies"), Value::Sequence(flat));
-    } else {
-        gm.remove(s_key("proxies"));
+    if let Some(declared) = group.get("proxies").and_then(Value::as_sequence) {
+        output.extend(declared.iter().filter(|v| {
+            v.as_str().is_some_and(|n| allowed.contains(n) && !seen.contains(n))
+        }).cloned());
     }
 }
 
@@ -210,12 +241,12 @@ pub fn apply_quality_value(
     }
 
     // 3. 清除旧内部隐藏组保证双遍幂等
-    let orig_groups = root_map
+    let mut orig_groups = root_map
         .get(s_key("proxy-groups"))
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-
+    expand_quality_tiers(&mut orig_groups, &node_set)?;
     let mut groups: Vec<Value> = orig_groups
         .into_iter()
         .filter(|g| {
@@ -224,13 +255,20 @@ pub fn apply_quality_value(
                 .is_none_or(|nm| {
                     nm != PROBE_GROUP_PREFIX
                         && !nm.starts_with(&format!("{PROBE_GROUP_PREFIX}-"))
-                        && !nm.contains("-质量-")
                 })
         })
         .collect();
 
+    let mut existing_names: HashSet<String> = groups.iter()
+        .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
     let mut extra_groups: Vec<Value> = Vec::new();
+    let managed_region = |name: &str| REGION_AUTO_GROUPS.contains(&name)
+        || (name.ends_with("-自动") && !name.ends_with("-AI-自动")
+            && order.is_some_and(|o| o.region_orders.contains_key(name) || o.regions.contains_key(name)));
 
+    let has_providers = root_map.get("proxy-providers").and_then(Value::as_mapping)
+        .is_some_and(|p| !p.is_empty());
     if enabled {
         for g in &mut groups {
             let Some(gm) = g.as_mapping_mut() else {
@@ -238,7 +276,24 @@ pub fn apply_quality_value(
             };
             let gname = str_val(gm, "name").unwrap_or("").to_string();
 
-            if AI_GROUPS.contains(&gname.as_str()) {
+            let ai = AI_GROUPS.contains(&gname.as_str())
+                || (gname.ends_with("-AI-自动") && order.is_some_and(|o| o.ai.contains_key(&gname)));
+            if !matches!(str_val(gm, "type"), Some("url-test" | "fallback"))
+                || (!ai && !managed_region(&gname))
+            {
+                continue;
+            }
+            // A nested policy may carry a separate backup chain or manual choice.
+            if gm.get("proxies").and_then(Value::as_sequence).is_some_and(|seq| {
+                seq.iter().any(|v| !v.as_str().is_some_and(|n| node_set.contains(n)))
+            }) {
+                continue;
+            }
+            let Some(allowed) = crate::membership::allowed(gm, &node_set, has_providers) else {
+                continue;
+            };
+            let node_set = &allowed;
+            if ai {
                 gm.insert(s_key("type"), Value::String("fallback".into()));
                 gm.remove(s_key("tolerance"));
                 gm.insert(s_key("lazy"), Value::Bool(true));
@@ -246,21 +301,22 @@ pub fn apply_quality_value(
 
                 if let Some(cand) = order.and_then(|o| o.ai.get(&gname)) {
                     let mut seen = HashSet::new();
-                    let valid: Vec<Value> = cand
+                    let mut valid: Vec<Value> = cand
                         .iter()
                         .filter(|n| node_set.contains(*n) && seen.insert((*n).clone()))
                         .map(|n| Value::String(n.clone()))
                         .collect();
                     if !valid.is_empty() {
+                        append_unranked(gm, &seen, node_set, &mut valid);
                         gm.insert(s_key("proxies"), Value::Sequence(valid));
                         gm.remove(s_key("include-all"));
+                        gm.remove(s_key("include-all-proxies"));
                         gm.remove(s_key("filter"));
-                        gm.remove(s_key("exclude-filter"));
                     }
                 }
-            } else if REGION_AUTO_GROUPS.contains(&gname.as_str()) {
+            } else {
                 if region_strategy == RegionStrategy::LatencyFirst {
-                    restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                    restore_flat_url_test(gm, node_set);
                     continue;
                 }
                 if region_strategy == RegionStrategy::WeightedFallback {
@@ -286,24 +342,25 @@ pub fn apply_quality_value(
                         }
                     }
                     if !valid.is_empty() {
+                        append_unranked(gm, &seen, node_set, &mut valid);
                         gm.insert(s_key("type"), Value::String("fallback".into()));
                         gm.remove(s_key("tolerance"));
                         gm.remove(s_key("include-all"));
+                        gm.remove(s_key("include-all-proxies"));
                         gm.remove(s_key("filter"));
-                        gm.remove(s_key("exclude-filter"));
                         gm.insert(s_key("lazy"), Value::Bool(true));
                         gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
                         gm.insert(s_key("proxies"), Value::Sequence(valid));
                     } else {
-                        restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                        restore_flat_url_test(gm, node_set);
                     }
                     continue;
                 }
                 let mut applied_tiered = false;
                 if let Some(tiers_raw) = order.and_then(|o| o.regions.get(&gname)) {
                     let mut active_tiers: Vec<(String, Vec<String>)> = Vec::new();
+                    let mut seen = HashSet::new();
                     for td in tiers_raw {
-                        let mut seen = HashSet::new();
                         let tnodes: Vec<String> = td
                             .nodes
                             .iter()
@@ -339,6 +396,9 @@ pub fn apply_quality_value(
                                 chain.push(Value::String(tnodes[0].clone()));
                             } else {
                                 let sub_name = format!("{prefix}-质量-{tlabel}");
+                                if !existing_names.insert(sub_name.clone()) {
+                                    return Err(format!("策略组 {sub_name} 已存在，保留原配置"));
+                                }
                                 let mut sub = Mapping::new();
                                 sub.insert(s_key("name"), Value::String(sub_name.clone()));
                                 sub.insert(s_key("type"), Value::String("url-test".into()));
@@ -349,6 +409,11 @@ pub fn apply_quality_value(
                                 sub.insert(s_key("timeout"), timeout.clone());
                                 sub.insert(s_key("lazy"), Value::Bool(true));
                                 sub.insert(s_key("hidden"), Value::Bool(true));
+                                for key in ["exclude-filter", "exclude-type"] {
+                                    if let Some(value) = gm.get(key) {
+                                        sub.insert(s_key(key), value.clone());
+                                    }
+                                }
                                 sub.insert(s_key("max-failed-times"), Value::Number(2.into()));
                                 sub.insert(
                                     s_key("empty-fallback"),
@@ -364,12 +429,13 @@ pub fn apply_quality_value(
                                 chain.push(Value::String(sub_name));
                             }
                         }
+                        append_unranked(gm, &seen, node_set, &mut chain);
 
                         gm.insert(s_key("type"), Value::String("fallback".into()));
                         gm.remove(s_key("tolerance"));
                         gm.remove(s_key("include-all"));
+                        gm.remove(s_key("include-all-proxies"));
                         gm.remove(s_key("filter"));
-                        gm.remove(s_key("exclude-filter"));
                         gm.insert(s_key("lazy"), Value::Bool(true));
                         gm.insert(s_key("max-failed-times"), Value::Number(2.into()));
                         gm.insert(s_key("proxies"), Value::Sequence(chain));
@@ -377,7 +443,7 @@ pub fn apply_quality_value(
                     }
                 }
                 if !applied_tiered {
-                    restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                    restore_flat_url_test(gm, node_set);
                 }
             }
         }
@@ -385,8 +451,8 @@ pub fn apply_quality_value(
         for g in &mut groups {
             if let Some(gm) = g.as_mapping_mut() {
                 let gname = str_val(gm, "name").unwrap_or("").to_string();
-                if REGION_AUTO_GROUPS.contains(&gname.as_str()) {
-                    restore_flat_url_test_if_tiered(gm, order, &gname, &node_set);
+                if managed_region(&gname) && matches!(str_val(gm, "type"), Some("url-test" | "fallback")) {
+                    restore_flat_url_test(gm, &node_set);
                 }
             }
         }
@@ -553,6 +619,7 @@ proxy-groups:
                 vec!["SG-DC-1".into(), "SG-Home".into(), "SG-DC-2".into()],
             )]),
             summary: vec![],
+            history: BTreeMap::new(),
         };
 
         let mut v1: Value = serde_yaml::from_str(yaml_src).unwrap();
@@ -628,6 +695,7 @@ proxy-groups:
                 vec!["SG-DC-1".into(), "SG-Home".into(), "SG-DC-2".into()],
             )]),
             summary: vec![],
+            history: BTreeMap::new(),
         };
 
         let mut val: Value = serde_yaml::from_str(yaml_src).unwrap();
@@ -694,6 +762,7 @@ proxy-groups:
                 vec!["HK-Fast".into(), "HK-Mid".into(), "HK-Slow".into()],
             )]),
             summary: vec![],
+            history: BTreeMap::new(),
         };
 
         let mut v1: Value = serde_yaml::from_str(yaml_src).unwrap();

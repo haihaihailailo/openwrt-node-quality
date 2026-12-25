@@ -1,6 +1,9 @@
 use crate::config::{AiStrategy, RegionStrategy};
+use crate::stability::{History, Stability};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const MAX_ORDER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScoringPolicy {
@@ -117,6 +120,8 @@ pub struct ProbeResult {
     pub speed_ttfb_ms: Option<u32>,
     #[serde(default)]
     pub speed_tested: bool,
+    #[serde(skip)]
+    pub history: History,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +169,8 @@ pub struct ScoredNode {
     pub speed_tested: bool,
     #[serde(default)]
     pub composite_score: f64,
+    #[serde(default)]
+    pub stability_penalty: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +194,10 @@ pub struct SummaryRow {
     pub speed_ttfb_ms: Option<u32>,
     #[serde(default)]
     pub composite_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_stability: Option<Stability>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,6 +266,8 @@ pub struct OrderDocument {
     #[serde(default)]
     pub region_orders: BTreeMap<String, Vec<String>>,
     pub summary: Vec<SummaryRow>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history: BTreeMap<String, History>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +319,11 @@ pub fn tier_name(rank: u8) -> &'static str {
         7 => "T5",
         _ => "T6",
     }
+}
+
+pub fn quality_tier_region(name: &str) -> Option<&str> {
+    let (region, tier) = name.rsplit_once("-质量-")?;
+    (!region.is_empty() && (1..=8).any(|rank| tier_name(rank) == tier)).then_some(region)
 }
 
 pub fn is_info_node(name: &str) -> bool {
@@ -425,6 +443,68 @@ pub fn score_node(
         speed_ttfb_ms: probe.speed_ttfb_ms,
         speed_tested: probe.speed_tested,
         composite_score: 0.0,
+        stability_penalty: probe.history.regular().map_or(0.0, |v| v.penalty),
+    }
+}
+
+fn score_ai_node(
+    probe: &ProbeResult,
+    has_ai: bool,
+    cache: &HashMap<String, IpQuality>,
+    delay_penalty_ms: u32,
+) -> ScoredNode {
+    let delay = if has_ai { probe.ai_delay } else { probe.delay };
+    let mut node = score_node(probe, delay, cache, delay_penalty_ms);
+    if has_ai {
+        node.stability_penalty = probe.history.ai().map_or(0.0, |v| v.penalty);
+    }
+    node
+}
+
+impl ScoredNode {
+    // Only for comparing candidates. Never replace the actual delay in the report.
+    fn adjusted_delay(&self) -> u32 {
+        let ms = self.delay.unwrap_or(u32::MAX);
+        ms.saturating_add((f64::from(ms.max(100)) * self.stability_penalty / 25.0).round() as u32)
+    }
+
+    fn can_stick_to(&self, top: &Self, policy: ScoringPolicy) -> bool {
+        self.rank < 8 && self.stability_penalty <= top.stability_penalty + f64::from(policy.sticky_score_margin)
+    }
+}
+
+fn weighted_cmp(a: &ScoredNode, b: &ScoredNode) -> std::cmp::Ordering {
+    // Even a usable node that scores zero must precede an offline node with cached speed.
+    (a.rank >= 8).cmp(&(b.rank >= 8))
+        .then_with(|| b.composite_score.total_cmp(&a.composite_score))
+        .then_with(|| a.stability_penalty.total_cmp(&b.stability_penalty))
+        .then_with(|| b.speed_mbps.unwrap_or(-1.0).total_cmp(&a.speed_mbps.unwrap_or(-1.0)))
+        .then_with(|| a.delay.cmp(&b.delay))
+        .then_with(|| a.rank.cmp(&b.rank))
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+fn sort_pure_ai(
+    scored: &mut [ScoredNode],
+    old: Option<&str>,
+    policy: ScoringPolicy,
+    stalled: impl Fn(&ScoredNode) -> bool,
+    avoid_sticking: impl Fn(&ScoredNode) -> bool,
+) {
+    scored.sort_by(|a, b| {
+        a.rank.cmp(&b.rank)
+            .then_with(|| stalled(a).cmp(&stalled(b)))
+            .then_with(|| b.composite_score.total_cmp(&a.composite_score))
+            .then_with(|| a.stability_penalty.total_cmp(&b.stability_penalty))
+            .then_with(|| a.delay.unwrap_or(u32::MAX).cmp(&b.delay.unwrap_or(u32::MAX)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    if let (Some(name), Some(top)) = (old, scored.first()) {
+        if let Some(pos) = scored.iter().position(|s| {
+            s.name == name && s.rank == top.rank && !avoid_sticking(s) && s.can_stick_to(top, policy)
+        }) {
+            scored[..=pos].rotate_right(1);
+        }
     }
 }
 
@@ -511,7 +591,7 @@ pub fn compute_composite_score(
         score -= 20.0;
     }
 
-    ((score.clamp(0.0, 100.0)) * 10.0).round() / 10.0
+    ((score - s.stability_penalty).clamp(0.0, 100.0) * 10.0).round() / 10.0
 }
 
 fn prelim_score_no_speed(s: &ScoredNode, best_delay: u32, policy: ScoringPolicy) -> f64 {
@@ -523,11 +603,11 @@ fn prelim_score_no_speed(s: &ScoredNode, best_delay: u32, policy: ScoringPolicy)
     let wp = f64::from(policy.weight_purity);
     let wd = f64::from(policy.weight_delay) + f64::from(policy.weight_speed) * 0.5;
     let wsum = (wp + wd).max(1.0);
-    (wp * p_score + wd * d_score) / wsum
+    (wp * p_score + wd * d_score) / wsum - s.stability_penalty
 }
 
 /// 决赛圈 Top-K 初筛：每个普通地区选出前 K 名（必含最快节点、最高纯净度快节点与上次冠军），
-/// 并补充 3 个 AI 组最高纯净度档前 2 名（去重），控制全量测速总流量在极低水平。
+/// 并补充 各 AI 组最高纯净度档前 2 名（去重），控制全量测速总流量在极低水平。
 pub fn select_speedtest_finalists(
     nodes: &[DiscoveredNode],
     probes: &HashMap<String, ProbeResult>,
@@ -547,7 +627,7 @@ pub fn select_speedtest_finalists(
         }
     };
 
-    // 1. 普通 6 大地区决赛圈
+    // 1. 普通地区决赛圈
     let mut regions_grouped: BTreeMap<String, Vec<&DiscoveredNode>> = BTreeMap::new();
     for n in nodes {
         if !n.auto_group.is_empty() {
@@ -603,11 +683,9 @@ pub fn select_speedtest_finalists(
             }
         }
 
-        // 必选 B：同区延迟最快第 1 名
+        // 必选 B：在延迟和稳定性之间折算，避免长期抖动的低延迟节点挤占测速名额。
         if let Some(fastest) = scored.iter().min_by(|a, b| {
-            a.delay
-                .unwrap_or(99999)
-                .cmp(&b.delay.unwrap_or(99999))
+            a.adjusted_delay().cmp(&b.adjusted_delay())
                 .then_with(|| a.rank.cmp(&b.rank))
                 .then_with(|| a.name.cmp(&b.name))
         }) {
@@ -620,7 +698,7 @@ pub fn select_speedtest_finalists(
         if let Some(purest) = scored.iter().min_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
-                .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
+                .then_with(|| a.adjusted_delay().cmp(&b.adjusted_delay()))
                 .then_with(|| a.name.cmp(&b.name))
         }) {
             if region_picks.len() < top_k && reg_seen.insert(purest.name.clone()) {
@@ -650,7 +728,7 @@ pub fn select_speedtest_finalists(
         }
     }
 
-    // 2. 3 个 AI 组最高纯净度档前 2 名（与普通地区自动去重，极少增加测速数）
+    // 2. 各 AI 组最高纯净度档前 2 名（与普通地区自动去重，极少增加测速数）
     let mut ai_grouped: BTreeMap<String, Vec<&DiscoveredNode>> = BTreeMap::new();
     for n in nodes {
         if let Some(ai_g) = &n.ai_group {
@@ -668,8 +746,7 @@ pub fn select_speedtest_finalists(
             .iter()
             .filter_map(|n| {
                 let p = probes.get(&n.name)?;
-                let d = if has_ai { p.ai_delay } else { p.delay };
-                let s = score_node(p, d, cache, policy.delay_penalty_ms);
+                let s = score_ai_node(p, has_ai, cache, policy.delay_penalty_ms);
                 if s.rank < 8 && s.delay.is_some() && s.ip.is_some() {
                     Some(s)
                 } else {
@@ -683,7 +760,7 @@ pub fn select_speedtest_finalists(
         scored.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
-                .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
+                .then_with(|| a.adjusted_delay().cmp(&b.adjusted_delay()))
                 .then_with(|| a.name.cmp(&b.name))
         });
         let best_rank = scored[0].rank;
@@ -704,9 +781,7 @@ pub fn select_speedtest_finalists(
                 .iter()
                 .filter(|s| s.rank <= 3)
                 .min_by(|a, b| {
-                    a.delay
-                        .unwrap_or(99999)
-                        .cmp(&b.delay.unwrap_or(99999))
+                    a.adjusted_delay().cmp(&b.adjusted_delay())
                         .then_with(|| a.rank.cmp(&b.rank))
                         .then_with(|| a.name.cmp(&b.name))
                 })
@@ -734,6 +809,7 @@ pub fn build_order_document(
     api_fail: usize,
     speed_stats: SpeedRunStats,
 ) -> OrderDocument {
+    let prev_order = prev_order.filter(|doc| doc.profile == profile);
     let mut uniq_names = HashSet::new();
     let mut valid_names = HashSet::new();
 
@@ -748,7 +824,7 @@ pub fn build_order_document(
         }
     }
 
-    // 1. 常规 6 地区组：计算三维综合分并按策略生成有序队列 / 分层结构
+    // 1. 常规地区组：计算综合分并按策略生成有序队列 / 分层结构
     let mut regions_grouped: BTreeMap<String, Vec<&DiscoveredNode>> = BTreeMap::new();
     for n in nodes {
         if n.auto_group.is_empty() {
@@ -788,20 +864,9 @@ pub fn build_order_document(
             composite_by_name.insert(s.name.clone(), s.composite_score);
         }
 
-        // 计算该地区按三维综合评分降序的固定顺位（供 WeightedFallback 及看板展示）
+        // 综合评分降序的固定顺位（供 WeightedFallback 及看板展示）
         let mut weighted_sorted = scored.clone();
-        weighted_sorted.sort_by(|a, b| {
-            b.composite_score
-                .total_cmp(&a.composite_score)
-                .then_with(|| {
-                    b.speed_mbps
-                        .unwrap_or(-1.0)
-                        .total_cmp(&a.speed_mbps.unwrap_or(-1.0))
-                })
-                .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
-                .then_with(|| a.rank.cmp(&b.rank))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        weighted_sorted.sort_by(weighted_cmp);
 
         // 普通地区冠军防震荡粘性：若上次冠军仍在线且未低速/未超高延迟，且与新第 1 名分差 <= sticky_score_margin，保持首位
         if policy.region_strategy == RegionStrategy::WeightedFallback {
@@ -817,7 +882,7 @@ pub fn build_order_document(
                     let speed_ok = !s.speed_tested || s.speed_mbps.unwrap_or(0.0) >= min_speed;
                     let delay_ok = s.delay.is_some_and(|d| d <= policy.delay_penalty_ms);
                     s.name == of
-                        && s.rank < 8
+                        && s.can_stick_to(top, policy)
                         && speed_ok
                         && delay_ok
                         && (top_score - s.composite_score) <= margin
@@ -842,7 +907,7 @@ pub fn build_order_document(
                 .iter()
                 .filter_map(|s| {
                     if s.rank < 8 {
-                        s.delay.map(|d| (d, s.rank))
+                        s.delay.map(|_| (s.adjusted_delay(), s.rank))
                     } else {
                         None
                     }
@@ -856,7 +921,8 @@ pub fn build_order_document(
                 };
                 for s in &mut scored {
                     if s.rank < demoted_rank {
-                        if let Some(d) = s.delay {
+                        if s.delay.is_some() {
+                            let d = s.adjusted_delay();
                             let exceeds_gap =
                                 d > best_d.saturating_add(policy.region_delay_gap_ms);
                             let exceeds_ratio = u64::from(d) * 100
@@ -874,7 +940,7 @@ pub fn build_order_document(
         scored.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
-                .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
+                .then_with(|| a.adjusted_delay().cmp(&b.adjusted_delay()))
                 .then_with(|| a.name.cmp(&b.name))
         });
 
@@ -914,7 +980,7 @@ pub fn build_order_document(
         regions_out.insert(auto_group, tiers);
     }
 
-    // 2. 3 个 AI 固定顺位组：严格坚守纯净度 8 档第一，同档内以实测速度 + AI 延迟优选并保留粘性
+    // 2. 各 AI 固定顺位组：按策略应用 AI 专有成功率、抖动与旧首选保护。
     let mut ai_grouped: BTreeMap<String, Vec<&DiscoveredNode>> = BTreeMap::new();
     for n in nodes {
         if let Some(ai_g) = &n.ai_group {
@@ -939,8 +1005,7 @@ pub fn build_order_document(
                     name: n.name.clone(),
                     ..Default::default()
                 });
-                let d = if has_ai { p.ai_delay } else { p.delay };
-                score_node(&p, d, cache, policy.delay_penalty_ms)
+                score_ai_node(&p, has_ai, cache, policy.delay_penalty_ms)
             })
             .collect();
 
@@ -967,12 +1032,12 @@ pub fn build_order_document(
                 // 纯净度优先 + 低速安全让位：仅影响 AI 组有效排序，不改变 summary 真实档位
                 // 干净节点 (T1/T2/T3) 最高只降至 rank=3 (T3 同级)，绝不降到 T4a/T4b/T4c 脏 IP 之下
                 for s in &mut scored {
-                    if s.rank >= 7 || !s.speed_tested {
+                    if s.rank >= 7 {
                         continue;
                     }
-                    let drop_steps: u8 = if is_stalled(s) {
+                    let drop_steps: u8 = if is_stalled(s) || s.stability_penalty >= 20.0 {
                         2
-                    } else if is_slow(s) {
+                    } else if is_slow(s) || s.stability_penalty >= 10.0 {
                         1
                     } else {
                         0
@@ -986,64 +1051,14 @@ pub fn build_order_document(
                         }
                     }
                 }
-                scored.sort_by(|a, b| {
-                    a.rank
-                        .cmp(&b.rank)
-                        .then_with(|| is_stalled(a).cmp(&is_stalled(b)))
-                        .then_with(|| b.composite_score.total_cmp(&a.composite_score))
-                        .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-                let best_rank = scored.first().map(|s| s.rank).unwrap_or(99);
-                if let Some(of) = old_first {
-                    if let Some(pos) = scored
-                        .iter()
-                        .position(|s| s.name == of && s.rank == best_rank && !is_slow(s))
-                    {
-                        if pos > 0 {
-                            let item = scored.remove(pos);
-                            scored.insert(0, item);
-                        }
-                    }
-                }
+                sort_pure_ai(&mut scored, old_first, policy, is_stalled, is_slow);
             }
             AiStrategy::PurityStrict => {
-                // 严格纯净度优先：绝不跨档降级，仅同档内断流垫底 + 综合分降序，粘性保旧首位防飘 IP
-                scored.sort_by(|a, b| {
-                    a.rank
-                        .cmp(&b.rank)
-                        .then_with(|| is_stalled(a).cmp(&is_stalled(b)))
-                        .then_with(|| b.composite_score.total_cmp(&a.composite_score))
-                        .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-                let best_rank = scored.first().map(|s| s.rank).unwrap_or(99);
-                if let Some(of) = old_first {
-                    if let Some(pos) = scored
-                        .iter()
-                        .position(|s| s.name == of && s.rank == best_rank && !is_stalled(s))
-                    {
-                        if pos > 0 {
-                            let item = scored.remove(pos);
-                            scored.insert(0, item);
-                        }
-                    }
-                }
+                // 仅在同档内择优，保留严格纯净度边界。
+                sort_pure_ai(&mut scored, old_first, policy, is_stalled, is_stalled);
             }
             AiStrategy::Weighted => {
-                // 三维综合评分优先：融合纯净度 + 延迟 + 速度直接排序，带 sticky_score_margin 防震荡粘性
-                scored.sort_by(|a, b| {
-                    b.composite_score
-                        .total_cmp(&a.composite_score)
-                        .then_with(|| {
-                            b.speed_mbps
-                                .unwrap_or(-1.0)
-                                .total_cmp(&a.speed_mbps.unwrap_or(-1.0))
-                        })
-                        .then_with(|| a.delay.unwrap_or(99999).cmp(&b.delay.unwrap_or(99999)))
-                        .then_with(|| a.rank.cmp(&b.rank))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
+                scored.sort_by(weighted_cmp);
                 if let (Some(of), Some(top)) = (old_first, scored.first()) {
                     let top_score = top.composite_score;
                     let margin = f64::from(policy.sticky_score_margin);
@@ -1051,7 +1066,7 @@ pub fn build_order_document(
                         let speed_ok = !s.speed_tested || s.speed_mbps.unwrap_or(0.0) >= min_speed;
                         let delay_ok = s.delay.is_some_and(|d| d <= policy.delay_penalty_ms);
                         s.name == of
-                            && s.rank < 8
+                            && s.can_stick_to(top, policy)
                             && speed_ok
                             && delay_ok
                             && (top_score - s.composite_score) <= margin
@@ -1128,6 +1143,8 @@ pub fn build_order_document(
             speed_mbps: s.speed_mbps,
             speed_ttfb_ms: s.speed_ttfb_ms,
             composite_score: Some(cscore),
+            stability: p.history.regular(),
+            ai_stability: p.history.ai(),
         });
     }
     summary.sort_by(|a, b| {
@@ -1172,6 +1189,10 @@ pub fn build_order_document(
         regions: regions_out,
         region_orders: region_orders_out,
         summary,
+        history: probes.iter()
+            .filter(|(name, p)| uniq_names.contains(name.as_str()) && !p.history.is_empty())
+            .map(|(name, p)| (name.clone(), p.history.clone()))
+            .collect(),
     }
 }
 
@@ -1474,6 +1495,7 @@ mod tests {
             regions: BTreeMap::new(),
             region_orders: BTreeMap::from([("美国-自动".into(), vec!["US-Prev-Champ".into()])]),
             summary: vec![],
+            history: BTreeMap::new(),
         };
 
         let policy = ScoringPolicy {
@@ -1697,5 +1719,59 @@ mod tests {
         assert_eq!(doc_weighted.ai["美国-AI-自动"][0], "US-T4c-Dirty-Fast");
         assert_eq!(doc_weighted.ai_strategy, "weighted");
         assert_ne!(doc2.fingerprint, doc_weighted.fingerprint);
+    }
+
+    #[test]
+    fn unstable_winner_loses_without_crossing_profiles_or_mixing_ai_and_regular() {
+        let nodes: Vec<_> = ["old", "steady"].iter().map(|n| DiscoveredNode {
+            name: n.to_string(), region: "R".into(), manual_group: "R节点".into(),
+            auto_group: "R-自动".into(), ai_group: Some("R-AI-自动".into()),
+        }).collect();
+        let cache = HashMap::from([("192.0.2.1".to_string(), mk_q("192.0.2.1", "business", false, false, false, false))]);
+        let mut probes: HashMap<_,_> = nodes.iter().map(|n| (n.name.clone(), ProbeResult {
+            name:n.name.clone(), ip:Some("192.0.2.1".into()), delay:Some(100), ai_delay:Some(100),
+            speed_mbps:Some(80.0), speed_tested:true, ..Default::default()
+        })).collect();
+        let make = |probes: &HashMap<String, ProbeResult>, prior, policy| build_order_document(
+            "one", "now".into(), &nodes, probes, &cache, prior, policy, 0, 0, 0, 0, SpeedRunStats::default()
+        );
+        let policy = ScoringPolicy::default();
+        let old = make(&probes, None, policy);
+        assert_eq!(old.ai["R-AI-自动"][0], "old");
+        assert_eq!(old.region_orders["R-自动"][0], "old");
+        let p = probes.get_mut("old").unwrap();
+        p.delay = Some(95);
+        p.ai_delay = Some(95);
+        for t in 1..=8 {
+            let delay = if t%2 == 1 { 0 } else { 95 };
+            p.history = History::update(Some(&p.history), None, t*60, t*60, Some(delay), Some(95));
+        }
+        let normal = make(&probes, Some(&old), policy);
+        assert_eq!(normal.region_orders["R-自动"][0], "steady");
+        assert_eq!(normal.ai["R-AI-自动"][0], "old");
+        let p = probes.get_mut("old").unwrap();
+        for t in 9..=16 {
+            p.history = History::update(Some(&p.history), None, t*60, t*60, None, Some(if t%2==1 { 400 } else { 95 }));
+        }
+        for strategy in [AiStrategy::Weighted, AiStrategy::PurityStrict, AiStrategy::PurityBalanced] {
+            let doc = make(&probes, Some(&old), ScoringPolicy {ai_strategy:strategy, ..policy});
+            assert_eq!(doc.ai["R-AI-自动"][0], "steady");
+            assert_eq!(doc.region_orders["R-自动"][0], "steady");
+            let roundtrip: OrderDocument = serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            assert_eq!(roundtrip.history["old"].regular().unwrap().success_pct, 50.0);
+            assert_eq!(roundtrip.history["old"].ai().unwrap().success_pct, 100.0);
+        }
+        let mut legacy = serde_json::to_value(&old).unwrap();
+        legacy.as_object_mut().unwrap().remove("history");
+        let mut other: OrderDocument = serde_json::from_value(legacy).unwrap();
+        assert!(other.history.is_empty());
+        other.profile = "two".into();
+        other.ai.get_mut("R-AI-自动").unwrap().reverse();
+        probes.get_mut("old").unwrap().history = History::default();
+        assert_eq!(make(&probes, Some(&other), policy).ai["R-AI-自动"][0], "old");
+        probes.remove("old");
+        let no_old = make(&probes, None, policy);
+        assert_eq!(no_old.region_orders["R-自动"][0], "steady");
+        assert!(no_old.history.is_empty());
     }
 }

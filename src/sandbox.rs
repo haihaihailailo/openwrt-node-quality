@@ -1,5 +1,5 @@
 use crate::config::{now_unix, Paths, PROBE_SLOTS};
-use crate::hook::{probe_group_name, probe_listener_name, quote_yaml11_ambiguous_scalars};
+use crate::hook::{expand_quality_tiers, probe_group_name, probe_listener_name, quote_yaml11_ambiguous_scalars};
 #[cfg(unix)]
 use crate::mihomo::clash_pid;
 use crate::mihomo::{is_loopback_port_open, MihomoClient, ProbeSlot};
@@ -461,9 +461,50 @@ pub fn prepare_sandbox_yaml(
     let hosts_map = root_map.get(s_key("hosts")).and_then(Value::as_mapping);
     expand_hosts_aliases(&mut proxies, hosts_map);
 
-    // 2. 收集全部有效节点名并按地区归类
-    let mut by_region: BTreeMap<&'static str, Vec<(String, &'static str, &'static str, Option<&'static str>)>> =
-        BTreeMap::new();
+    // Explicit groups constrain both manual membership and legacy name-based
+    // discovery. They may assign different subsets to regular and AI routes.
+    let mut groups = root_map.get("proxy-groups").and_then(Value::as_sequence)
+        .cloned().unwrap_or_default();
+    let leaf_names = proxies.iter().filter_map(|p| p.get("name").and_then(Value::as_str))
+        .map(str::to_string).collect::<HashSet<_>>();
+    expand_quality_tiers(&mut groups, &leaf_names)?;
+    let mut declared = HashMap::new();
+    let mut limits = HashMap::new();
+    let mut automatic = HashSet::new();
+    let has_providers = root_map.get("proxy-providers").and_then(Value::as_mapping)
+        .is_some_and(|p| !p.is_empty());
+    for group in groups.iter().filter_map(Value::as_mapping) {
+        let Some(name) = group.get("name").and_then(Value::as_str) else { continue };
+        if !(name.ends_with("节点") || name.ends_with("-自动")) {
+            continue;
+        }
+        if matches!(group.get("type").and_then(Value::as_str), Some("url-test" | "fallback")) {
+            automatic.insert(name);
+        }
+        let members = crate::membership::allowed(group, &leaf_names, has_providers);
+        limits.insert(name, members.unwrap_or_default());
+    }
+    for group in &groups {
+        if group.get("type").and_then(Value::as_str) != Some("select") {
+            continue;
+        }
+        let Some(manual) = group.get("name").and_then(Value::as_str) else { continue };
+        let Some(region) = manual.strip_suffix("节点").filter(|r| !r.is_empty()) else { continue };
+        let auto = format!("{region}-自动");
+        let ai = format!("{region}-AI-自动");
+        let has_auto = automatic.contains(auto.as_str());
+        let has_ai = automatic.contains(ai.as_str());
+        if !has_auto && !has_ai { continue; }
+        let Some(members) = limits.get(manual) else { continue };
+        for name in members {
+            declared.entry(name.as_str()).or_insert_with(|| (
+                region.to_string(), manual.to_string(),
+                if has_auto { auto.clone() } else { String::new() },
+                has_ai.then(|| ai.clone()),
+            ));
+        }
+    }
+    let mut by_region: BTreeMap<String, Vec<DiscoveredNode>> = BTreeMap::new();
     let mut seen_names = HashSet::new();
     let mut kept_proxies: Vec<Value> = Vec::new();
 
@@ -480,37 +521,32 @@ pub fn prepare_sandbox_yaml(
         if is_info_node(nm) {
             continue;
         }
-        let (region, manual_group, auto_group, ai_group) = classify_region_from_name(nm);
-        by_region
-            .entry(region)
-            .or_default()
-            .push((nm.to_string(), manual_group, auto_group, ai_group));
+        let (region, manual_group, mut auto_group, mut ai_group) = declared.remove(nm).unwrap_or_else(|| {
+            let (r, m, a, ai) = classify_region_from_name(nm);
+            (r.into(), m.into(), a.into(), ai.map(str::to_string))
+        });
+        let allows = |group: &str| limits.get(group).is_none_or(|members| members.contains(nm));
+        if !allows(&manual_group) || !allows(&auto_group) {
+            auto_group.clear();
+        }
+        ai_group = ai_group.filter(|ai| allows(&manual_group) && allows(ai));
+        by_region.entry(region.clone()).or_default().push(DiscoveredNode {
+            region, manual_group, auto_group, ai_group, name: nm.to_string(),
+        });
     }
 
     let mut discovered: Vec<DiscoveredNode> = Vec::new();
     let mut manual_group_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut all_probe_nodes: Vec<String> = Vec::new();
 
-    for (region, items) in by_region {
-        let formal: Vec<_> = items
-            .iter()
-            .filter(|(nm, _, _, _)| !nm.contains("实验性"))
-            .cloned()
-            .collect();
-        let chosen = if !formal.is_empty() { formal } else { items };
-        for (nm, manual_group, auto_group, ai_group) in chosen {
-            manual_group_members
-                .entry(manual_group.to_string())
-                .or_default()
-                .push(nm.clone());
-            all_probe_nodes.push(nm.clone());
-            discovered.push(DiscoveredNode {
-                region: region.to_string(),
-                manual_group: manual_group.to_string(),
-                auto_group: auto_group.to_string(),
-                ai_group: ai_group.map(ToString::to_string),
-                name: nm,
-            });
+    for mut items in by_region.into_values() {
+        if items.iter().any(|n| !n.name.contains("实验性")) {
+            items.retain(|n| !n.name.contains("实验性"));
+        }
+        for node in items {
+            manual_group_members.entry(node.manual_group.clone()).or_default().push(node.name.clone());
+            all_probe_nodes.push(node.name.clone());
+            discovered.push(node);
         }
     }
 

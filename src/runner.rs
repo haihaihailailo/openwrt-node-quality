@@ -5,7 +5,7 @@ use crate::config::{
 use crate::hook::load_order;
 use crate::mihomo::{active_profile_from_uci, MihomoClient, ProbeSlot};
 use crate::model::{
-    build_order_document, select_speedtest_finalists, DiscoveredNode, IpQuality, OrderDocument,
+    build_order_document, select_speedtest_finalists, DiscoveredNode, IpQuality,
     ProbeResult, RunState, ScoringPolicy, SpeedRunStats,
 };
 use crate::quality::{build_proxied_agent, probe_exit_ip, query_ip_quality_multi_source};
@@ -25,8 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-const GEN204_URL: &str = "https://www.gstatic.com/generate_204";
-const OPENAI_URL: &str = "https://auth.openai.com/favicon.ico";
+use crate::stability::{History, GEN204_URL, OPENAI_URL};
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -393,6 +392,56 @@ fn execute_one_profile(
     outcome
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DelayProbe<'a> {
+    Regular(&'a str),
+    AiGroup(&'a str),
+    AiNode(&'a str),
+}
+
+fn delay_plan<'a>(
+    nodes: &'a [DiscoveredNode],
+    live: Option<&serde_json::Map<String, JsonValue>>,
+) -> Vec<DelayProbe<'a>> {
+    let mut by_manual = std::collections::BTreeMap::<&str, Vec<&DiscoveredNode>>::new();
+    for node in nodes {
+        by_manual.entry(&node.manual_group).or_default().push(node);
+    }
+    let mut plan = Vec::new();
+    let mut tested = HashSet::new();
+    for (manual, members) in by_manual {
+        if live.is_none_or(|m| m.contains_key(manual)) {
+            plan.push(DelayProbe::Regular(manual));
+        }
+        let Some(ai) = members.iter().find_map(|n| n.ai_group.as_deref()) else {
+            continue;
+        };
+        let allowed: std::collections::BTreeSet<_> = members.iter()
+            .filter(|n| n.ai_group.is_some() && tested.insert(n.name.as_str()))
+            .map(|n| n.name.as_str()).collect();
+        if allowed.is_empty() {
+            continue;
+        }
+        // Prefer one native request. Never test an entire manual group or a
+        // nested fallback chain when only a subset is eligible for AI.
+        let batch = if let Some(groups) = live {
+            [ai, manual].into_iter().find(|name| {
+                groups.get(*name).and_then(|g| g.get("all")).and_then(JsonValue::as_array)
+                    .is_some_and(|seq| seq.len() == allowed.len()
+                        && seq.iter().filter_map(JsonValue::as_str).collect::<std::collections::BTreeSet<_>>() == allowed)
+            })
+        } else {
+            (allowed.len() == members.len()).then_some(manual)
+        };
+        if let Some(name) = batch {
+            plan.push(DelayProbe::AiGroup(name));
+        } else {
+            plan.extend(allowed.into_iter().map(DelayProbe::AiNode));
+        }
+    }
+    plan
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_with_client(
     paths: &Paths,
@@ -426,24 +475,10 @@ fn run_with_client(
 
     let mut uniq_nodes: Vec<String> = Vec::new();
     let mut seen_nodes = HashSet::new();
-    let mut manual_groups: Vec<String> = Vec::new();
-    let mut ai_manual_groups: Vec<String> = Vec::new();
-    let mut seen_mg = HashSet::new();
-    let mut seen_ai_mg = HashSet::new();
-
+    let requests = delay_plan(nodes, existing_groups);
     for n in nodes {
         if seen_nodes.insert(n.name.clone()) {
             uniq_nodes.push(n.name.clone());
-        }
-        // 在现网模式下仅对真实存在于 Mihomo 的手动组做批量 delay；沙盒模式下所有 manual_group 均已自动创建
-        let group_exists = existing_groups
-            .map(|m| m.contains_key(&n.manual_group))
-            .unwrap_or(true);
-        if group_exists && seen_mg.insert(n.manual_group.clone()) {
-            manual_groups.push(n.manual_group.clone());
-        }
-        if group_exists && n.ai_group.is_some() && seen_ai_mg.insert(n.manual_group.clone()) {
-            ai_manual_groups.push(n.manual_group.clone());
         }
     }
 
@@ -457,39 +492,44 @@ fn run_with_client(
         worker_count
     ));
 
-    // Phase 1: 并发批量测常规 204 延迟与美/日/新 OpenAI 延迟
+    // Phase 1: 并发批量测常规 204 与实际配置了 AI 组的地区。
+    let delay_started = now_unix();
     state.stage = "delay".into();
     state.done = 0;
-    state.total = manual_groups.len() + ai_manual_groups.len();
+    state.total = requests.len();
     write_state(paths, state);
 
     let delays_204: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::new());
     let delays_ai: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::new());
-    let done_cnt = AtomicUsize::new(0);
-
-    std::thread::scope(|s| {
-        for mg in &manual_groups {
-            let c = client;
-            let d204 = &delays_204;
-            let dc = &done_cnt;
-            s.spawn(move || {
-                let m = c.group_delay(mg, GEN204_URL, None, 5000);
-                if let Ok(mut guard) = d204.lock() {
-                    guard.extend(m);
+    // A subscription can declare arbitrarily many regions. Keep the original
+    // per-node probe budget and limit concurrent controller requests as well.
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..requests.len().min(cfg.concurrency.clamp(1, 8)) {
+            scope.spawn(|| {
+                while let Some(&request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (results, rows) = match request {
+                        DelayProbe::Regular(group) =>
+                            (&delays_204, client.group_delay(group, GEN204_URL, None, 5000)),
+                        DelayProbe::AiGroup(group) =>
+                            (&delays_ai, client.group_delay(group, OPENAI_URL, Some(200), 5000)),
+                        DelayProbe::AiNode(name) => {
+                            let Some(ms) = client.single_node_delay(name, OPENAI_URL, Some(200), 5000) else {
+                                continue;
+                            };
+                            (&delays_ai, HashMap::from([(name.to_string(), ms)]))
+                        }
+                    };
+                    if let Ok(mut map) = results.lock() {
+                        for (key, delay) in rows {
+                            map.entry(key).and_modify(|ms| {
+                                if *ms == 0 || (delay > 0 && delay < *ms) {
+                                    *ms = delay;
+                                }
+                            }).or_insert(delay);
+                        }
+                    }
                 }
-                dc.fetch_add(1, Ordering::Relaxed);
-            });
-        }
-        for mg in &ai_manual_groups {
-            let c = client;
-            let dai = &delays_ai;
-            let dc = &done_cnt;
-            s.spawn(move || {
-                let m = c.group_delay(mg, OPENAI_URL, Some(200), 5000);
-                if let Ok(mut guard) = dai.lock() {
-                    guard.extend(m);
-                }
-                dc.fetch_add(1, Ordering::Relaxed);
             });
         }
     });
@@ -535,11 +575,11 @@ fn run_with_client(
                         break;
                     }
                     let name = &nodes_ref[i];
-                    c.switch_group(&slot_cloned.group_name, name);
-                    let exit = probe_exit_ip(&agent);
+                    let switched = c.switch_group(&slot_cloned.group_name, name);
+                    let exit = if switched { probe_exit_ip(&agent) } else { None };
                     let mut delay = d204.get(name).copied();
-                    if delay.is_none() && exit.is_some() {
-                        delay = c.single_node_delay(name, GEN204_URL, 4000);
+                    if delay.unwrap_or(0) == 0 && exit.is_some() {
+                        delay = c.single_node_delay(name, GEN204_URL, None, 4000).or(delay);
                     }
                     let ai_delay = dai.get(name).copied();
                     let pr = ProbeResult {
@@ -567,6 +607,27 @@ fn run_with_client(
 
     *state = state_lock.into_inner().unwrap_or_else(|_| state.clone());
     let mut probes = probes_map.into_inner().unwrap_or_default();
+
+    // Re-read only the local controller after probing. It records explicit
+    // timeouts that may be missing from group/delay. No new outbound tests.
+    let prev_order = load_order(paths, profile);
+    let observed = client.fetch_proxies().ok();
+    let proxy_map = observed.as_ref().and_then(|root| root.get("proxies"))
+        .and_then(JsonValue::as_object).or(existing_groups);
+    let observed_at = now_unix();
+    for name in &uniq_nodes {
+        let p = probes.entry(name.clone()).or_insert_with(|| ProbeResult {
+            name: name.clone(), ..Default::default()
+        });
+        p.history = History::update(
+            prev_order.as_ref().and_then(|o| o.history.get(name)),
+            proxy_map.and_then(|m| m.get(name)),
+            delay_started, observed_at, p.delay, p.ai_delay,
+        );
+        p.delay = p.delay.filter(|&ms| ms > 0);
+        p.ai_delay = p.ai_delay.filter(|&ms| ms > 0);
+    }
+    drop(observed);
 
     // 整理唯一出口 IP -> 代表节点，以及备用健康节点列表
     let mut ip_to_node: Vec<(String, String)> = Vec::new();
@@ -654,7 +715,10 @@ fn run_with_client(
                             break;
                         }
                         let (ip, own_node) = &items[i];
-                        c.switch_group(&slot_cloned.group_name, own_node);
+                        if !c.switch_group(&slot_cloned.group_name, own_node) {
+                            fails.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let ans = query_ip_quality_multi_source(&agent, ip, || {
                             if alts.is_empty() {
                                 return false;
@@ -709,7 +773,6 @@ fn run_with_client(
     ));
 
     // Phase 3.5: 决赛圈 Top-K 限流下载测速（4 槽并发、流式时间/字节双封顶 + 速度缓存复用）
-    let prev_order: Option<OrderDocument> = load_order(paths, profile);
     let policy = ScoringPolicy {
         delay_penalty_ms: cfg.delay_penalty_ms,
         region_strategy: cfg.region_strategy,
@@ -835,7 +898,7 @@ fn run_with_client(
         }
     }
 
-    // Phase 4: 三维综合评分、有效率保底、冠军防震荡粘性与指纹比对
+    // Phase 4: 综合评分、有效率保底、冠军防震荡粘性与指纹比对
     state.stage = "scoring".into();
     write_state(paths, state);
 
@@ -876,7 +939,10 @@ fn run_with_client(
     };
 
     let order_bytes =
-        serde_json::to_vec_pretty(&new_order).map_err(|e| format!("序列化排序结果失败: {e}"))?;
+        serde_json::to_vec(&new_order).map_err(|e| format!("序列化排序结果失败: {e}"))?;
+    if order_bytes.len() > crate::model::MAX_ORDER_BYTES {
+        return Err("排序报告超过 4 MiB，已保留原排序".into());
+    }
     let target_order = paths.order_file(profile);
     atomic_write(&target_order, &order_bytes)?;
     log(&format!(
@@ -896,4 +962,32 @@ fn run_with_client(
         changed,
         is_active,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_ai_probe_uses_only_the_permitted_subset_once() {
+        use DelayProbe::{AiGroup, AiNode, Regular};
+        let member = |name: &str, ai: bool| DiscoveredNode {
+            region: "R".into(),
+            manual_group: "R节点".into(),
+            auto_group: "R-自动".into(),
+            ai_group: ai.then(|| "R-AI-自动".into()),
+            name: name.to_owned(),
+        };
+        let nodes = [member("a", true), member("b", false)];
+        let mut live = serde_json::json!({
+            "R节点": {"all":["a","b"]},
+            "R-AI-自动": {"all":["a"]}
+        });
+        assert_eq!(delay_plan(&nodes, live.as_object()), [Regular("R节点"), AiGroup("R-AI-自动")]);
+        live["R-AI-自动"]["all"] = serde_json::json!(["a", "backup"]);
+        assert_eq!(delay_plan(&nodes, live.as_object()), [Regular("R节点"), AiNode("a")]);
+        assert_eq!(delay_plan(&nodes, None), [Regular("R节点"), AiNode("a")]);
+        assert_eq!(delay_plan(&[member("a",true)], None), [Regular("R节点"), AiGroup("R节点")]);
+        assert_eq!(delay_plan(&[member("b",false)], None), [Regular("R节点")]);
+    }
 }

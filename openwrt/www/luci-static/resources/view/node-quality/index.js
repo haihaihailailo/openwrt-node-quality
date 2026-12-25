@@ -100,7 +100,7 @@ var STAGE_MAP = {
 	probe_ip: '探测出口 IP',
 	query_quality: '6 源质量判定',
 	speedtest: '决赛圈测速',
-	scoring: '三维综合评分',
+	scoring: '综合评分',
 	reloading: '重载 OpenClash',
 	error: '上次执行异常'
 };
@@ -111,20 +111,20 @@ var REGION_STRATEGY_MAP = {
 	purity_first: '严格纯净度'
 };
 var AI_STRATEGY_MAP = {
-	purity_balanced: '纯净优先·低速让位',
+	purity_balanced: '纯净优先·低速或不稳让位',
 	purity_strict: '严格纯净度',
-	weighted: '三维综合评分'
+	weighted: '综合评分'
 };
 var REGION_STRATEGY_HINT = {
-	weighted_fallback: '按纯净度 + 延迟 + 实测速度三维综合分生成 Fallback 固定顺位，并按防震荡分差保护首位减少切换。',
+	weighted_fallback: '按纯净度、延迟和速度加权，再按历史成功率和抖动调整顺位。小幅变化保留原首选。',
 	latency_first: '保持 Mihomo 原生 URL-Test 实时择优（不锁固定顺位），仅依赖低延迟自动切换。',
-	balanced: '按 8 档纯净度分层，但若高纯净度节点相对同区最快明显高延迟，自动降档兜底避免锁死慢节点。',
+	balanced: '按纯净度分层，延迟和稳定性明显落后时降档。',
 	purity_first: '严格按 8 档 IP 纯净度由高到低回退，优先保证最高纯净度出口。'
 };
 var AI_STRATEGY_HINT = {
-	purity_balanced: '坚守 8 档纯净度优先；当高纯净度节点实测低于低速阈值时自动降档向同区高速干净节点（T1-T3）让位，绝不降进脏 IP（T4+）。',
-	purity_strict: '严格死守最高纯净度档（T1/T2），绝不跨档降级；仅在同一纯净度档位内按速度优选并避开断流节点。',
-	weighted: '与普通地区同口径，按纯净度 + 延迟 + 实测速度三维综合评分排序并启用防震荡分差，极致追求响应速度。'
+	purity_balanced: '优先选择纯净出口。低速或不稳定时允许降档，T1 至 T3 仍优先于风险节点。',
+	purity_strict: '仅在相同纯净度档位内按综合分和稳定性优选。',
+	weighted: '按纯净度、AI 延迟和速度加权，再按 AI 历史成功率和抖动调整顺位。'
 };
 var UPDATE_STAGE_MAP = {
 	idle: '空闲',
@@ -895,7 +895,7 @@ return view.extend({
 		var spCached = (cur.stats && cur.stats.speed_cache_hits) || 0;
 		var spNote = (spTested > 0 || spCached > 0) ? (' · 测速 ' + spTested + ' / 缓存 ' + spCached) : '';
 		var regSubTitle = docStrategy === 'weighted_fallback'
-			? ('三维加权 Fallback（纯净度+延迟+速度）' + spNote + ' · ' + (cur.updated_at || '-'))
+			? ('综合顺位（含成功率和抖动）' + spNote + ' · ' + (cur.updated_at || '-'))
 			: (docStrategy === 'latency_first'
 				? ('低延迟优先 · 仅左侧 AI 组锁定纯净度 · ' + (cur.updated_at || '-'))
 				: (docStrategy === 'balanced'
@@ -1164,6 +1164,16 @@ return view.extend({
 		this.fillTableRows(rows, (cur.summary || []).length);
 	},
 
+	delayCell: function(ms, history) {
+		const cell = E('td', { 'class': 'nq-mono' }, ms === null || ms === undefined ? '-' : ms + ' ms');
+		if (history && history.samples > 0) {
+			cell.appendChild(E('div', {}, '成功 ' + history.success_pct + '% · ' + history.samples + ' 次'));
+			if (history.jitter_ms !== null && history.jitter_ms !== undefined)
+				cell.appendChild(E('div', {}, '抖动 ' + history.jitter_ms + ' ms'));
+		}
+		return cell;
+	},
+
 	fillTableRows: function(rows, totalLen) {
 		var self = this;
 		if (!this.tbodyEl) return;
@@ -1230,8 +1240,8 @@ return view.extend({
 				E('td', {}, E('span', { 'class': 'nq-badge nq-b-' + r.tier }, r.tier)),
 				E('td', {}, r.name || '-'),
 				E('td', {}, spEl),
-				E('td', { 'class': 'nq-mono' }, r.delay != null ? (r.delay + ' ms') : '-'),
-				E('td', { 'class': 'nq-mono' }, r.ai_delay != null ? (r.ai_delay + ' ms') : '-'),
+				self.delayCell(r.delay, r.stability),
+				self.delayCell(r.ai_delay, r.ai_stability),
 				E('td', {}, TYPE_MAP[r.type] || r.type || '-'),
 				E('td', { 'class': riskCls }, riskTxt),
 				E('td', {}, ipEl),
@@ -1341,8 +1351,8 @@ return view.extend({
 			'change': syncConditionalFields
 		}, [
 			E('option', { 'value': 'purity_balanced', 'selected': curAiStrategy === 'purity_balanced' ? 'selected' : null }, '纯净优先 · 低速安全让位（推荐，绝不降进脏 IP）'),
-			E('option', { 'value': 'purity_strict', 'selected': curAiStrategy === 'purity_strict' ? 'selected' : null }, '严格纯净度优先（死守最高档，仅同档按速度优选）'),
-			E('option', { 'value': 'weighted', 'selected': curAiStrategy === 'weighted' ? 'selected' : null }, '三维综合评分（与普通区同口径，速度优先）')
+			E('option', { 'value': 'purity_strict', 'selected': curAiStrategy === 'purity_strict' ? 'selected' : null }, '严格纯净度优先（同档内比较速度和稳定性）'),
+			E('option', { 'value': 'weighted', 'selected': curAiStrategy === 'weighted' ? 'selected' : null }, '综合评分（含 AI 成功率和抖动）')
 		]);
 		refs.ai_strategy = aiStrategySel;
 		var aiStrategyField = E('div', { 'class': 'nq-field' }, [
@@ -1376,7 +1386,7 @@ return view.extend({
 			},
 			{
 				label: '极致速度',
-				desc: '普通区与 AI 组均按三维综合评分选最快节点（权重 15 / 35 / 50）',
+				desc: '普通区与 AI 组均按综合分和稳定性排序（权重 15 / 35 / 50）',
 				vals: { region_strategy: 'weighted_fallback', ai_strategy: 'weighted', weight_purity: 15, weight_delay: 35, weight_speed: 50, speed_min_mbps: 20, sticky_score_margin: 5 }
 			},
 			{
@@ -1415,7 +1425,7 @@ return view.extend({
 		var normalPanel = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
 				E('span', {}, '普通地区自动组设置'),
-				E('small', {}, '香港 / 新加坡 / 日本 / 美国 / 台湾 / 越南-自动')
+				E('small', {}, '各地区的「-自动」组')
 			]),
 			E('div', { 'class': 'nq-form-grid' }, [
 				strategyField,
@@ -1429,7 +1439,7 @@ return view.extend({
 		var aiPanel = E('div', { 'class': 'nq-panel' }, [
 			E('div', { 'class': 'nq-panel-title' }, [
 				E('span', {}, 'AI 自动组设置'),
-				E('small', {}, '美国 / 日本 / 新加坡-AI-自动')
+				E('small', {}, '各地区的「-AI-自动」组')
 			]),
 			E('div', { 'class': 'nq-form-grid' }, [
 				aiStrategyField,
