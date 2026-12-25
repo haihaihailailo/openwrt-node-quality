@@ -8,7 +8,7 @@ use crate::model::{
     build_order_document, select_speedtest_finalists, DiscoveredNode, IpQuality,
     ProbeResult, RunState, ScoringPolicy, SpeedRunStats,
 };
-use crate::quality::{build_proxied_agent, probe_exit_ip, query_ip_quality_multi_source};
+use crate::quality::{build_proxied_agent, probe_exit_ip, probe_web, query_ip_quality_multi_source};
 use crate::sandbox::{
     discover_available_profiles, resolve_profile_config_path, validate_profile_name,
     SandboxInstance,
@@ -442,6 +442,11 @@ fn delay_plan<'a>(
     plan
 }
 
+fn web_candidates(nodes: &[DiscoveredNode]) -> HashSet<&str> {
+    nodes.iter().filter(|n| !n.auto_group.is_empty())
+        .map(|n| n.name.as_str()).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_with_client(
     paths: &Paths,
@@ -544,7 +549,8 @@ fn run_with_client(
         t0.elapsed().as_millis()
     ));
 
-    // Phase 2: 多槽并发探测实时出口 IP
+    // Phase 2: 同一隔离槽测出口和一次实际 GET，按订阅内的节点去重。
+    let web_nodes = web_candidates(nodes);
     state.stage = "probe_ip".into();
     state.done = 0;
     state.total = uniq_nodes.len();
@@ -563,6 +569,7 @@ fn run_with_client(
             let d204 = &d204_map;
             let dai = &dai_map;
             let st_mtx = &state_lock;
+            let web = &web_nodes;
             let slot_cloned: ProbeSlot = slot.clone();
             s.spawn(move || {
                 let proxy_url = c.build_proxy_url(slot_cloned.port);
@@ -582,6 +589,13 @@ fn run_with_client(
                         delay = c.single_node_delay(name, GEN204_URL, None, 4000).or(delay);
                     }
                     let ai_delay = dai.get(name).copied();
+                    let response = if exit.is_some() && delay.is_some_and(|d| d > 0)
+                        && web.contains(name.as_str())
+                    {
+                        probe_web(&agent, cfg.response_target)
+                    } else {
+                        None
+                    };
                     let pr = ProbeResult {
                         name: name.clone(),
                         ip: exit.as_ref().map(|e| e.ip.clone()),
@@ -589,6 +603,7 @@ fn run_with_client(
                         aso: exit.as_ref().map(|e| e.aso.clone()).unwrap_or_default(),
                         delay,
                         ai_delay,
+                        response,
                         ..Default::default()
                     };
                     if let Ok(mut g) = pmap.lock() {
@@ -624,10 +639,19 @@ fn run_with_client(
             proxy_map.and_then(|m| m.get(name)),
             delay_started, observed_at, p.delay, p.ai_delay,
         );
+        p.history.record_web(cfg.response_target, p.response, observed_at);
         p.delay = p.delay.filter(|&ms| ms > 0);
         p.ai_delay = p.ai_delay.filter(|&ms| ms > 0);
     }
     drop(observed);
+    let measured = probes.values().filter_map(|p| p.response);
+    let tested = measured.clone().count();
+    let failed = measured.clone().filter(|r| r.ms == 0).count();
+    let slow = measured.filter(|r| r.ms >= crate::stability::SLOW_MS).count();
+    log(&format!(
+        "WEB: profile={profile} target={:?} tested={tested} failed={failed} slow={slow}",
+        cfg.response_target
+    ));
 
     // 整理唯一出口 IP -> 代表节点，以及备用健康节点列表
     let mut ip_to_node: Vec<(String, String)> = Vec::new();
@@ -772,7 +796,7 @@ fn run_with_client(
         t0.elapsed().as_millis()
     ));
 
-    // Phase 3.5: 决赛圈 Top-K 限流下载测速（4 槽并发、流式时间/字节双封顶 + 速度缓存复用）
+    // Phase 3.5: 按组初筛，单槽串行下载，流量和时长双封顶。
     let policy = ScoringPolicy {
         delay_penalty_ms: cfg.delay_penalty_ms,
         region_strategy: cfg.region_strategy,
@@ -989,5 +1013,19 @@ mod tests {
         assert_eq!(delay_plan(&nodes, None), [Regular("R节点"), AiNode("a")]);
         assert_eq!(delay_plan(&[member("a",true)], None), [Regular("R节点"), AiGroup("R节点")]);
         assert_eq!(delay_plan(&[member("b",false)], None), [Regular("R节点")]);
+    }
+
+    #[test]
+    fn web_probe_is_once_per_eligible_leaf_only() {
+        let member = |name: &str, auto: &str, ai: bool| DiscoveredNode {
+            region: "X".into(), manual_group: "X节点".into(), auto_group: auto.into(),
+            ai_group: ai.then(|| "X-AI-自动".into()), name: name.into(),
+        };
+        let nodes = [
+            member("a", "X-自动", true), member("a", "Y-自动", false),
+            member("b", "Y-自动", false), member("ai-only", "", true),
+            member("manual", "", false), member("unpaired", "", false),
+        ];
+        assert_eq!(web_candidates(&nodes), HashSet::from(["a", "b"]));
     }
 }

@@ -76,6 +76,7 @@ pub fn handle_rpc_list() {
             "max_cache_entries": 2000,
             "delay_penalty_ms": 1500,
             "region_strategy": "weighted_fallback",
+            "response_target": "google",
             "ai_strategy": "purity_balanced",
             "region_delay_gap_ms": 50,
             "region_delay_ratio_pct": 180,
@@ -443,6 +444,12 @@ fn rpc_set_config(paths: &Paths, args: &JsonValue) -> JsonValue {
     if let Some(v) = args.get("delay_penalty_ms").and_then(JsonValue::as_u64) {
         cfg.delay_penalty_ms = v.min(u32::MAX as u64) as u32;
     }
+    if let Some(v) = args.get("response_target") {
+        let Ok(target) = serde_json::from_value(v.clone()) else {
+            return json!({"ok": false, "error": "网页响应目标只允许 google、cloudflare 或 off"});
+        };
+        cfg.response_target = target;
+    }
     if let Some(v) = args.get("region_strategy").and_then(JsonValue::as_str) {
         match RegionStrategy::parse(v) {
             Some(s) => cfg.region_strategy = s,
@@ -774,6 +781,7 @@ mod tests {
             "cron_all_profiles": true,
             "region_strategy": "weighted_fallback",
             "ai_strategy": "weighted",
+            "response_target": "cloudflare",
             "region_delay_gap_ms": 60,
             "region_delay_ratio_pct": 200,
             "speedtest_enabled": true,
@@ -798,6 +806,12 @@ mod tests {
         assert_eq!(loaded["config"]["cron_all_profiles"], json!(true));
         assert_eq!(loaded["config"]["region_strategy"], json!("weighted_fallback"));
         assert_eq!(loaded["config"]["ai_strategy"], json!("weighted"));
+        assert_eq!(loaded["config"]["response_target"], json!("cloudflare"));
+        for target in [json!("http://localhost"), json!("other"), json!(1), JsonValue::Null] {
+            let bad = rpc_set_config(&paths, &json!({"response_target": target}));
+            assert_eq!(bad["ok"], json!(false));
+        }
+        assert_eq!(rpc_get_config(&paths)["config"]["response_target"], json!("cloudflare"));
         assert_eq!(loaded["config"]["region_delay_gap_ms"], json!(60));
         assert_eq!(loaded["config"]["region_delay_ratio_pct"], json!(200));
         assert_eq!(loaded["config"]["speedtest_top_k"], json!(4));

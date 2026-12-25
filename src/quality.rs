@@ -1,7 +1,9 @@
+use crate::config::{now_unix, ResponseTarget};
 use crate::model::IpQuality;
+use crate::stability::WebProbe;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Proxy};
 
@@ -32,6 +34,31 @@ pub fn build_proxied_agent(proxy_url: &str, timeout_secs: u64) -> Result<Agent, 
         .http_status_as_error(false)
         .build()
         .new_agent())
+}
+
+/// Measure a fresh GET through the selected loopback slot. Timing ends after
+/// status/headers, including proxy setup and TLS. No response body is downloaded.
+pub fn probe_web(agent: &Agent, target: ResponseTarget) -> Option<WebProbe> {
+    let url = target.url()?;
+    let ms = measure_204(agent, url);
+    Some(WebProbe { target, at: now_unix(), ms })
+}
+
+fn measure_204(agent: &Agent, url: &str) -> u32 {
+    let start = Instant::now();
+    let result = agent.get(url)
+        .header("User-Agent", UA)
+        .header("Connection", "close")
+        .config()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .call();
+    if result.is_ok_and(|r| r.status().as_u16() == 204) {
+        start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32
+    } else {
+        0
+    }
 }
 
 fn fetch_text(agent: &Agent, url: &str) -> Option<(u16, String)> {
@@ -562,5 +589,31 @@ mod tests {
         let qic = parse_ipapi_com("8.8.4.4", ic).unwrap();
         assert_eq!(qic.ip_type, "hosting");
         assert!(!qic.inferred);
+    }
+
+    #[test]
+    fn fresh_get_times_headers_and_rejects_redirects_and_wrong_status() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/generate_204", listener.local_addr().unwrap());
+        let agent = Agent::config_builder().proxy(None).build().new_agent();
+        assert!(probe_web(&agent, ResponseTarget::Off).is_none());
+        let server = std::thread::spawn(move || {
+            for status in ["204 No Content", "302 Found", "200 OK"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut input = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(input.next().unwrap(), "GET /generate_204 HTTP/1.1");
+                assert!(input.any(|line| line.is_empty()));
+                std::thread::sleep(Duration::from_millis(40));
+                write!(socket, "HTTP/1.1 {status}\r\nLocation: /unexpected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        assert!(measure_204(&agent, &url) >= 30);
+        assert_eq!(measure_204(&agent, &url), 0);
+        assert_eq!(measure_204(&agent, &url), 0);
+        server.join().unwrap();
+        assert_eq!(measure_204(&agent, &url), 0);
     }
 }

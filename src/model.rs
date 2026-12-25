@@ -1,5 +1,5 @@
-use crate::config::{AiStrategy, RegionStrategy};
-use crate::stability::{History, Stability};
+use crate::config::{AiStrategy, RegionStrategy, ResponseTarget};
+use crate::stability::{History, Stability, WebProbe, SLOW_MS};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -122,6 +122,8 @@ pub struct ProbeResult {
     pub speed_tested: bool,
     #[serde(skip)]
     pub history: History,
+    #[serde(skip)]
+    pub response: Option<WebProbe>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +173,10 @@ pub struct ScoredNode {
     pub composite_score: f64,
     #[serde(default)]
     pub stability_penalty: f64,
+    #[serde(skip)]
+    response_ms: Option<u32>,
+    #[serde(skip)]
+    web_penalty: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +202,12 @@ pub struct SummaryRow {
     pub composite_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stability: Option<Stability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_target: Option<ResponseTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_stability: Option<Stability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_stability: Option<Stability>,
 }
@@ -444,6 +456,8 @@ pub fn score_node(
         speed_tested: probe.speed_tested,
         composite_score: 0.0,
         stability_penalty: probe.history.regular().map_or(0.0, |v| v.penalty),
+        response_ms: probe.response.map(|r| r.ms),
+        web_penalty: probe.history.web().map_or(0.0, |v| v.penalty),
     }
 }
 
@@ -457,19 +471,77 @@ fn score_ai_node(
     let mut node = score_node(probe, delay, cache, delay_penalty_ms);
     if has_ai {
         node.stability_penalty = probe.history.ai().map_or(0.0, |v| v.penalty);
+        node.response_ms = None;
+        node.web_penalty = 0.0;
     }
     node
 }
 
+// Never infer a broken region from a single endpoint failing for its entire
+// pool. Compare only peers in this group, including during Top-K screening.
+fn prepare_responses(group: &mut [ScoredNode]) {
+    let working = group.iter().any(|s| s.rank < 8 && s.response_ms.is_some_and(|ms| ms > 0));
+    for s in group {
+        if !working {
+            s.response_ms = None;
+        } else if s.response_ms.is_some() {
+            // One outage can affect both probes. Use the worse history once.
+            s.stability_penalty = s.stability_penalty.max(s.web_penalty);
+        }
+    }
+}
+
+// 0..1. Leave room for ordinary long-haul handshakes. Three-second stalls
+// lose most throughput credit. Failed GETs are handled separately.
+fn wait_factor(ms: u32) -> f64 {
+    if ms == 0 {
+        1.0
+    } else if ms <= SLOW_MS {
+        f64::from(ms.saturating_sub(200)) / 3200.0
+    } else {
+        (0.25 + 0.75 * f64::from(ms - SLOW_MS) / 2000.0).min(1.0)
+    }
+}
+
 impl ScoredNode {
+    fn delay_credit(&self, best_delay: u32, policy: ScoringPolicy) -> f64 {
+        if self.response_ms == Some(0) {
+            return 0.0;
+        }
+        let native = delay_score_in_region(self.delay, best_delay, policy.delay_penalty_ms);
+        self.response_ms.map_or(native, |ms| {
+            0.35 * native + 65.0 * (1.0 - wait_factor(ms))
+        })
+    }
+
+    fn speed_credit(&self) -> f64 {
+        if self.response_ms == Some(0) {
+            return 0.0;
+        }
+        let throughput = speed_score_for_mbps(self.speed_mbps, self.speed_tested);
+        let web = self.response_ms.map_or(0.0, wait_factor);
+        // Cached download TTFB is a weaker signal. Never replay it as a new GET.
+        let download = self.speed_ttfb_ms.filter(|&ms| ms > 0).map_or(0.0, wait_factor);
+        throughput * (1.0 - (0.90 * web).max(0.35 * download))
+    }
+
     // Only for comparing candidates. Never replace the actual delay in the report.
     fn adjusted_delay(&self) -> u32 {
+        if self.response_ms == Some(0) {
+            return u32::MAX;
+        }
         let ms = self.delay.unwrap_or(u32::MAX);
+        let web = self.response_ms.map_or(0.0, wait_factor);
         ms.saturating_add((f64::from(ms.max(100)) * self.stability_penalty / 25.0).round() as u32)
+            .saturating_add((web * 1000.0).round() as u32)
     }
 
     fn can_stick_to(&self, top: &Self, policy: ScoringPolicy) -> bool {
-        self.rank < 8 && self.stability_penalty <= top.stability_penalty + f64::from(policy.sticky_score_margin)
+        self.rank < 8
+            && (self.response_ms != Some(0) || top.response_ms == Some(0))
+            && self.stability_penalty <= top.stability_penalty + f64::from(policy.sticky_score_margin)
+            && self.response_ms.map_or(0.0, wait_factor)
+                <= top.response_ms.map_or(0.0, wait_factor) + 0.10
     }
 }
 
@@ -565,8 +637,8 @@ pub fn compute_composite_score(
         return 0.0;
     }
     let p_score = purity_score_for_rank(s.base_rank);
-    let d_score = delay_score_in_region(s.delay, best_delay, policy.delay_penalty_ms);
-    let s_score = speed_score_for_mbps(s.speed_mbps, s.speed_tested);
+    let d_score = s.delay_credit(best_delay, policy);
+    let s_score = s.speed_credit();
 
     let wp = f64::from(policy.weight_purity);
     let wd = f64::from(policy.weight_delay);
@@ -599,15 +671,15 @@ fn prelim_score_no_speed(s: &ScoredNode, best_delay: u32, policy: ScoringPolicy)
         return 0.0;
     }
     let p_score = purity_score_for_rank(s.base_rank);
-    let d_score = delay_score_in_region(s.delay, best_delay, policy.delay_penalty_ms);
+    let d_score = s.delay_credit(best_delay, policy);
     let wp = f64::from(policy.weight_purity);
     let wd = f64::from(policy.weight_delay) + f64::from(policy.weight_speed) * 0.5;
     let wsum = (wp + wd).max(1.0);
     (wp * p_score + wd * d_score) / wsum - s.stability_penalty
 }
 
-/// 决赛圈 Top-K 初筛：每个普通地区选出前 K 名（必含最快节点、最高纯净度快节点与上次冠军），
-/// 并补充 各 AI 组最高纯净度档前 2 名（去重），控制全量测速总流量在极低水平。
+/// 同组内优先保留仍稳定的旧首选、响应快的节点和高纯净度节点。
+/// AI 按自己的检测结果补选，同一订阅内相同节点只下载一次。
 pub fn select_speedtest_finalists(
     nodes: &[DiscoveredNode],
     probes: &HashMap<String, ProbeResult>,
@@ -654,6 +726,7 @@ pub fn select_speedtest_finalists(
         if scored.is_empty() {
             continue;
         }
+        prepare_responses(&mut scored);
         let best_delay = scored
             .iter()
             .filter_map(|s| s.delay)
@@ -663,7 +736,13 @@ pub fn select_speedtest_finalists(
         let mut region_picks: Vec<String> = Vec::new();
         let mut reg_seen: HashSet<String> = HashSet::new();
 
-        // 必选 A：上次该地区冠军（若仍在线），确保粘性比较公平有实测速度
+        let Some(fastest) = scored.iter().min_by(|a, b| {
+            a.adjusted_delay().cmp(&b.adjusted_delay())
+                .then_with(|| a.rank.cmp(&b.rank))
+                .then_with(|| a.name.cmp(&b.name))
+        }) else { continue };
+
+        // 旧首选慢响应或稳定性明显落后时，优先给健康候选实测名额。
         if let Some(prev_champ) = prev_order
             .and_then(|po| {
                 po.region_orders
@@ -676,22 +755,15 @@ pub fn select_speedtest_finalists(
                             .and_then(|t| t.nodes.first())
                     })
             })
-            .filter(|nm| scored.iter().any(|s| &s.name == *nm))
+            .filter(|nm| scored.iter().any(|s| &s.name == *nm && s.can_stick_to(fastest, policy)))
         {
             if reg_seen.insert(prev_champ.clone()) {
                 region_picks.push(prev_champ.clone());
             }
         }
 
-        // 必选 B：在延迟和稳定性之间折算，避免长期抖动的低延迟节点挤占测速名额。
-        if let Some(fastest) = scored.iter().min_by(|a, b| {
-            a.adjusted_delay().cmp(&b.adjusted_delay())
-                .then_with(|| a.rank.cmp(&b.rank))
-                .then_with(|| a.name.cmp(&b.name))
-        }) {
-            if region_picks.len() < top_k && reg_seen.insert(fastest.name.clone()) {
-                region_picks.push(fastest.name.clone());
-            }
+        if region_picks.len() < top_k && reg_seen.insert(fastest.name.clone()) {
+            region_picks.push(fastest.name.clone());
         }
 
         // 必选 C：同区最高纯净度档中延迟最快的节点（避免低延迟机房把优质家宽挤出决赛圈）
@@ -757,6 +829,7 @@ pub fn select_speedtest_finalists(
         if scored.is_empty() {
             continue;
         }
+        prepare_responses(&mut scored);
         scored.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
@@ -854,6 +927,7 @@ pub fn build_order_document(
             })
             .collect();
 
+        prepare_responses(&mut scored);
         let best_delay = scored
             .iter()
             .filter_map(|s| if s.rank < 8 { s.delay } else { None })
@@ -1009,6 +1083,7 @@ pub fn build_order_document(
             })
             .collect();
 
+        prepare_responses(&mut scored);
         let best_ai_delay = scored
             .iter()
             .filter_map(|s| if s.rank < 8 { s.delay } else { None })
@@ -1144,6 +1219,9 @@ pub fn build_order_document(
             speed_ttfb_ms: s.speed_ttfb_ms,
             composite_score: Some(cscore),
             stability: p.history.regular(),
+            response_ms: p.response.map(|r| r.ms),
+            response_target: p.response.map(|r| r.target),
+            web_stability: p.response.and_then(|_| p.history.web()),
             ai_stability: p.history.ai(),
         });
     }
@@ -1773,5 +1851,146 @@ mod tests {
         let no_old = make(&probes, None, policy);
         assert_eq!(no_old.region_orders["R-自动"][0], "steady");
         assert!(no_old.history.is_empty());
+    }
+
+    #[test]
+    fn actual_get_beats_cached_bandwidth_without_borrowing_a_faster_backup() {
+        let policy = ScoringPolicy { speedtest_top_k: 1, ..Default::default() };
+        let data = [
+            ("legacy", "X", 17, Some(206.6), 3562),
+            ("responsive", "X", 71, None, 118),
+            ("alternate", "Y", 12, Some(255.0), 85),
+            ("unpaired", "", 5, Some(500.0), 10),
+        ];
+        let mut nodes = Vec::new();
+        let mut probes = HashMap::new();
+        let ip = "192.0.2.7";
+        let cache = HashMap::from([(ip.to_owned(), mk_q(ip, "hosting", false, false, false, false))]);
+        for (name, region, delay, speed_mbps, _) in data {
+            nodes.push(DiscoveredNode {
+                name: name.into(), region: region.into(), manual_group: format!("{region}节点"),
+                auto_group: if region.is_empty() { String::new() } else { format!("{region}-自动") },
+                ai_group: None,
+            });
+            probes.insert(name.to_owned(), ProbeResult {
+                name: name.to_owned(), delay: Some(delay), ip: Some(ip.to_owned()), speed_mbps,
+                speed_tested: speed_mbps.is_some(), ai_delay: Some(80), ..Default::default()
+            });
+        }
+        let rank = |nodes: &[DiscoveredNode], p: &HashMap<_, _>, prev| build_order_document(
+            "A", "t".into(), nodes, p, &cache, prev, policy, 0, 0, 0, 0, SpeedRunStats::default()
+        );
+        let old = rank(&nodes, &probes, None);
+        assert_eq!(old.region_orders["X-自动"][0], "legacy");
+        for (name, _, _, _, ms) in data {
+            let p = probes.get_mut(name).unwrap();
+            let target = ResponseTarget::Google;
+            p.response = Some(WebProbe { target, ms, at: 100 });
+            p.history.record_web(target, p.response, 100);
+        }
+        let next = rank(&nodes, &probes, Some(&old));
+        assert_eq!(next.region_orders["X-自动"], ["responsive", "legacy"]);
+        assert_eq!(next.region_orders["Y-自动"], ["alternate"]);
+        assert_eq!(next.region_orders.len(), 2);
+        assert_eq!(select_speedtest_finalists(&nodes, &probes, &cache, Some(&old), policy),
+            ["responsive", "alternate"]);
+        let row = next.summary.iter().find(|n| n.name == "legacy").unwrap();
+        assert_eq!((row.delay, row.response_ms, row.speed_mbps), (Some(17), Some(3562), Some(206.6)));
+        assert_eq!(row.web_stability.unwrap().slow_pct, 100.0);
+        assert_eq!(row.web_stability.unwrap().samples, 1);
+        let json = serde_json::to_vec(&next).unwrap();
+        let back: OrderDocument = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.history["legacy"].web().unwrap().samples, 1);
+
+        // The same leaf has a good AI probe. Keep its AI ranking independent.
+        for n in nodes.iter_mut().filter(|n| n.region == "X") {
+            n.ai_group = Some("X-AI-自动".into());
+        }
+        let separate = rank(&nodes, &probes, Some(&old));
+        assert_eq!(separate.ai["X-AI-自动"][0], "legacy");
+        assert_eq!(separate.region_orders["X-自动"][0], "responsive");
+
+        // If this endpoint fails on every primary, a healthy backup in another
+        // group must not disable the primary's own outage protection.
+        for name in ["legacy", "responsive"] {
+            let p = probes.get_mut(name).unwrap();
+            for t in 2..=9 {
+                p.response = Some(WebProbe { target: ResponseTarget::Google, ms: 0, at: t * 100 });
+                p.history.record_web(ResponseTarget::Google, p.response, t * 100);
+            }
+        }
+        let outage = rank(&nodes, &probes, Some(&old));
+        assert_eq!(outage.region_orders, old.region_orders);
+        for row in outage.summary.iter().filter(|r| r.region == "X") {
+            let original = old.summary.iter().find(|s| s.name == row.name).unwrap();
+            assert_eq!(row.composite_score, original.composite_score);
+            assert_eq!(row.response_ms, Some(0));
+        }
+    }
+
+    #[test]
+    fn slow_or_failed_get_loses_stickiness_and_download_ttfb_has_bounded_effect() {
+        let p = ProbeResult {
+            name: "candidate".into(), ip: Some("192.0.2.8".into()), delay: Some(35),
+            speed_mbps: Some(200.0), speed_tested: true, ..Default::default()
+        };
+        let base = score_node(&p, p.delay, &HashMap::new(), 1500);
+        let policy = ScoringPolicy { sticky_score_margin: 30, ..Default::default() };
+        let fast = ScoredNode { response_ms: Some(145), ..base.clone() };
+        let score = |s: &ScoredNode| compute_composite_score(s, 35, policy);
+        let mut last = score(&fast);
+        for ms in [400, 1000, 1800, 3000] {
+            let s = ScoredNode { response_ms: Some(ms), ..base.clone() };
+            assert!(score(&s) < last);
+            last = score(&s);
+            if ms >= 1000 {
+                assert!(!s.can_stick_to(&fast, policy));
+            }
+        }
+        let failed = ScoredNode { response_ms: Some(0), ..base.clone() };
+        assert!(score(&failed) < last);
+        assert!(!failed.can_stick_to(&fast, policy));
+        let high_ttfb = ScoredNode { speed_ttfb_ms: Some(3600), ..fast.clone() };
+        assert!(score(&high_ttfb) < score(&fast) && score(&high_ttfb) > last);
+        let both = ScoredNode { speed_ttfb_ms: Some(3600), ..failed.clone() };
+        assert_eq!(score(&both), score(&failed));
+        let offline = ScoredNode { rank: 8, ..fast.clone() };
+        assert_eq!(score(&offline), 0.0);
+        assert!(weighted_cmp(&fast, &offline).is_lt());
+    }
+
+    #[test]
+    fn stable_peer_beats_peak_speed_after_recovery_without_double_counting_history() {
+        let target = ResponseTarget::Google;
+        let ip = "192.0.2.99";
+        let cache = HashMap::from([(ip.to_owned(), mk_q(ip, "hosting", false, false, false, false))]);
+        let mut p = ProbeResult {
+            name: "fast".into(), ip: Some(ip.to_owned()), delay: Some(25),
+            speed_mbps: Some(200.0), speed_tested: true, ..Default::default()
+        };
+        for i in 1..=8 {
+            let at = 60 * i;
+            let failed = i == 1 || i == 4;
+            p.history = History::update(Some(&p.history), None, at, at,
+                Some(if failed { 0 } else { 25 }), Some(80));
+            p.response = Some(WebProbe { target, at, ms: if failed { 0 } else { 140 } });
+            p.history.record_web(target, p.response, at);
+        }
+        let mut other = p.clone();
+        other.name = "stable".into();
+        other.speed_mbps = Some(100.0);
+        other.history = History::default();
+        let fast = score_node(&p, p.delay, &cache, 1500);
+        let stable = score_node(&other, other.delay, &cache, 1500);
+        let mut group = [fast, stable];
+        prepare_responses(&mut group);
+        assert_eq!(group[0].stability_penalty, 12.5);
+        let policy = ScoringPolicy::default();
+        assert!(compute_composite_score(&group[1], 25, policy) > compute_composite_score(&group[0], 25, policy));
+        assert!(!group[0].can_stick_to(&group[1], policy));
+        let mut ai = [score_ai_node(&p, true, &cache, 1500)];
+        prepare_responses(&mut ai);
+        assert_eq!(ai[0].stability_penalty, 0.0);
+        assert!(ai[0].response_ms.is_none());
     }
 }

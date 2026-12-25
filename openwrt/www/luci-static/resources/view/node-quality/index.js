@@ -42,7 +42,7 @@ var callSetConfig = rpc.declare({
 		'speed_cache_ttl_hours', 'weight_purity', 'weight_delay', 'weight_speed',
 		'sticky_score_margin', 'speed_min_mbps',
 		'concurrency', 'min_valid_percent', 'auto_reload',
-		'cron_all_profiles', 'update_repo'
+		'cron_all_profiles', 'update_repo', 'response_target'
 	]
 });
 
@@ -97,7 +97,7 @@ var STAGE_MAP = {
 	starting_sandbox: '启动隔离沙盒',
 	discovering: '发现节点',
 	delay: '并发测延迟',
-	probe_ip: '探测出口 IP',
+	probe_ip: '探测出口 IP 和网页响应',
 	query_quality: '6 源质量判定',
 	speedtest: '决赛圈测速',
 	scoring: '综合评分',
@@ -116,7 +116,7 @@ var AI_STRATEGY_MAP = {
 	weighted: '综合评分'
 };
 var REGION_STRATEGY_HINT = {
-	weighted_fallback: '按纯净度、延迟和速度加权，再按历史成功率和抖动调整顺位。小幅变化保留原首选。',
+	weighted_fallback: '按纯净度、延迟和下载速度评分。网页响应慢会降低延迟和速度得分，失败、抖动和反复慢响应会额外扣分。',
 	latency_first: '保持 Mihomo 原生 URL-Test 实时择优（不锁固定顺位），仅依赖低延迟自动切换。',
 	balanced: '按纯净度分层，延迟和稳定性明显落后时降档。',
 	purity_first: '严格按 8 档 IP 纯净度由高到低回退，优先保证最高纯净度出口。'
@@ -124,7 +124,7 @@ var REGION_STRATEGY_HINT = {
 var AI_STRATEGY_HINT = {
 	purity_balanced: '优先选择纯净出口。低速或不稳定时允许降档，T1 至 T3 仍优先于风险节点。',
 	purity_strict: '仅在相同纯净度档位内按综合分和稳定性优选。',
-	weighted: '按纯净度、AI 延迟和速度加权，再按 AI 历史成功率和抖动调整顺位。'
+	weighted: '按纯净度、AI 延迟和下载速度评分，结合 AI 请求的历史成功率、抖动和慢响应比例。'
 };
 var UPDATE_STAGE_MAP = {
 	idle: '空闲',
@@ -895,7 +895,7 @@ return view.extend({
 		var spCached = (cur.stats && cur.stats.speed_cache_hits) || 0;
 		var spNote = (spTested > 0 || spCached > 0) ? (' · 测速 ' + spTested + ' / 缓存 ' + spCached) : '';
 		var regSubTitle = docStrategy === 'weighted_fallback'
-			? ('综合顺位（含成功率和抖动）' + spNote + ' · ' + (cur.updated_at || '-'))
+			? ('综合顺位（含响应速度和稳定性）' + spNote + ' · ' + (cur.updated_at || '-'))
 			: (docStrategy === 'latency_first'
 				? ('低延迟优先 · 仅左侧 AI 组锁定纯净度 · ' + (cur.updated_at || '-'))
 				: (docStrategy === 'balanced'
@@ -1053,6 +1053,7 @@ return view.extend({
 			{ key: 'rank', label: '档位' },
 			{ key: 'name', label: '节点名称' },
 			{ key: 'speed_mbps', label: '实测速度', defaultDesc: true },
+			{ key: 'response_ms', label: '网页响应' },
 			{ key: 'delay', label: '常规延迟' },
 			{ key: 'ai_delay', label: 'OpenAI 延迟' },
 			{ key: 'type', label: 'IP 类型' },
@@ -1122,9 +1123,21 @@ return view.extend({
 
 	sortRows: function(rows) {
 		var self = this;
+		function responseOrder(ms) {
+			if (ms === null || ms === undefined) return 2;
+			return ms === 0 ? 1 : 0;
+		}
 		rows.sort(function(a, b) {
 			var k = self.state.sortKey;
 			var va = a[k], vb = b[k];
+			if (k === 'response_ms') {
+				// Successful requests first in either direction, then failures, then untested rows.
+				const ca = responseOrder(va);
+				const cb = responseOrder(vb);
+				if (ca !== cb) return ca - cb;
+				if (ca === 0 && va !== vb) return self.state.sortAsc ? va - vb : vb - va;
+				return (a.rank - b.rank) || String(a.name).localeCompare(String(b.name), 'zh-CN');
+			}
 			if (k === 'delay' || k === 'ai_delay' || k === 'rank') {
 				va = (va == null ? 999999 : Number(va));
 				vb = (vb == null ? 999999 : Number(vb));
@@ -1164,12 +1177,19 @@ return view.extend({
 		this.fillTableRows(rows, (cur.summary || []).length);
 	},
 
-	delayCell: function(ms, history) {
-		const cell = E('td', { 'class': 'nq-mono' }, ms === null || ms === undefined ? '-' : ms + ' ms');
+	delayCell: function(ms, history, target) {
+		let label = '-';
+		if (ms !== null && ms !== undefined)
+			label = ms === 0 ? '请求失败' : ms + ' ms';
+		if (target === 'google') label = 'Google · ' + label;
+		if (target === 'cloudflare') label = 'Cloudflare · ' + label;
+		const cell = E('td', { 'class': 'nq-mono' }, label);
 		if (history && history.samples > 0) {
 			cell.appendChild(E('div', {}, '成功 ' + history.success_pct + '% · ' + history.samples + ' 次'));
 			if (history.jitter_ms !== null && history.jitter_ms !== undefined)
 				cell.appendChild(E('div', {}, '抖动 ' + history.jitter_ms + ' ms'));
+			if (history.slow_pct > 0 || (target && history.slow_pct === 0))
+				cell.appendChild(E('div', {}, '慢响应 ≥1 秒 · ' + history.slow_pct + '%'));
 		}
 		return cell;
 	},
@@ -1183,7 +1203,7 @@ return view.extend({
 		}
 		if (rows.length === 0) {
 			this.tbodyEl.appendChild(E('tr', {}, [
-				E('td', { 'colspan': '13', 'class': 'nq-empty' }, '无匹配节点')
+				E('td', { 'colspan': '14', 'class': 'nq-empty' }, '无匹配节点')
 			]));
 			return;
 		}
@@ -1240,6 +1260,7 @@ return view.extend({
 				E('td', {}, E('span', { 'class': 'nq-badge nq-b-' + r.tier }, r.tier)),
 				E('td', {}, r.name || '-'),
 				E('td', {}, spEl),
+				self.delayCell(r.response_ms, r.web_stability, r.response_target),
 				self.delayCell(r.delay, r.stability),
 				self.delayCell(r.ai_delay, r.ai_stability),
 				E('td', {}, TYPE_MAP[r.type] || r.type || '-'),
@@ -1272,6 +1293,7 @@ return view.extend({
 		};
 		var curStrategy = c.region_strategy || 'weighted_fallback';
 		var curAiStrategy = c.ai_strategy || 'purity_balanced';
+		const responseTarget = c.response_target || 'google';
 		var curGap = c.region_delay_gap_ms != null ? c.region_delay_gap_ms : 50;
 		var curRatio = c.region_delay_ratio_pct != null ? c.region_delay_ratio_pct : 180;
 
@@ -1331,7 +1353,7 @@ return view.extend({
 			'class': 'nq-select',
 			'change': syncConditionalFields
 		}, [
-			E('option', { 'value': 'weighted_fallback', 'selected': curStrategy === 'weighted_fallback' ? 'selected' : null }, '综合评分固定顺位（推荐，纯净度+延迟+速度）'),
+			E('option', { 'value': 'weighted_fallback', 'selected': curStrategy === 'weighted_fallback' ? 'selected' : null }, '综合评分固定顺位（推荐，含网页响应和稳定性）'),
 			E('option', { 'value': 'latency_first', 'selected': curStrategy === 'latency_first' ? 'selected' : null }, '低延迟优先（原生 URL-Test 实时测延迟）'),
 			E('option', { 'value': 'balanced', 'selected': curStrategy === 'balanced' ? 'selected' : null }, '均衡降档（纯净度优先，同区高延迟降档）'),
 			E('option', { 'value': 'purity_first', 'selected': curStrategy === 'purity_first' ? 'selected' : null }, '严格纯净度优先（全地区按 8 档回退）')
@@ -1340,6 +1362,15 @@ return view.extend({
 		var strategyField = E('div', { 'class': 'nq-field' }, [
 			E('label', {}, '普通地区自动组策略'),
 			strategySel
+		]);
+		refs.response_target = E('select', { 'class': 'nq-select' }, [
+			E('option', { 'value': 'google', 'selected': responseTarget === 'google' ? 'selected' : null }, 'Google'),
+			E('option', { 'value': 'cloudflare', 'selected': responseTarget === 'cloudflare' ? 'selected' : null }, 'Cloudflare'),
+			E('option', { 'value': 'off', 'selected': responseTarget === 'off' ? 'selected' : null }, '关闭')
+		]);
+		const responseField = E('div', { 'class': 'nq-field' }, [
+			E('label', {}, '网页响应测试目标'),
+			refs.response_target
 		]);
 		var stickyField = numField('sticky_score_margin', '冠军防震荡分差 (0-30)', 0, 30, 5);
 		var gapField = numField('region_delay_gap_ms', '均衡降档延迟差值 (ms, 20-1000)', 20, 1000, curGap);
@@ -1352,7 +1383,7 @@ return view.extend({
 		}, [
 			E('option', { 'value': 'purity_balanced', 'selected': curAiStrategy === 'purity_balanced' ? 'selected' : null }, '纯净优先 · 低速安全让位（推荐，绝不降进脏 IP）'),
 			E('option', { 'value': 'purity_strict', 'selected': curAiStrategy === 'purity_strict' ? 'selected' : null }, '严格纯净度优先（同档内比较速度和稳定性）'),
-			E('option', { 'value': 'weighted', 'selected': curAiStrategy === 'weighted' ? 'selected' : null }, '综合评分（含 AI 成功率和抖动）')
+			E('option', { 'value': 'weighted', 'selected': curAiStrategy === 'weighted' ? 'selected' : null }, '综合评分（含 AI 稳定性和慢响应）')
 		]);
 		refs.ai_strategy = aiStrategySel;
 		var aiStrategyField = E('div', { 'class': 'nq-field' }, [
@@ -1429,6 +1460,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'nq-form-grid' }, [
 				strategyField,
+				responseField,
 				stickyField,
 				gapField,
 				ratioField
@@ -1457,6 +1489,7 @@ return view.extend({
 			'click': function() {
 				var prevStrat = (self.state.config && self.state.config.region_strategy) || curStrategy;
 				var prevAiStrat = (self.state.config && self.state.config.ai_strategy) || curAiStrategy;
+				const prevTarget = (self.state.config && self.state.config.response_target) || responseTarget;
 				var payload = {
 					enabled: !!refs.enabled.checked,
 					cron_enabled: !!refs.cron_enabled.checked,
@@ -1468,6 +1501,7 @@ return view.extend({
 					delay_penalty_ms: parseInt(refs.delay_penalty_ms.value, 10),
 					region_strategy: String(refs.region_strategy.value || 'weighted_fallback'),
 					ai_strategy: String(refs.ai_strategy.value || 'purity_balanced'),
+					response_target: refs.response_target.value,
 					region_delay_gap_ms: parseInt(refs.region_delay_gap_ms.value, 10),
 					region_delay_ratio_pct: parseInt(refs.region_delay_ratio_pct.value, 10),
 					speedtest_enabled: !!refs.speedtest_enabled.checked,
@@ -1502,14 +1536,18 @@ return view.extend({
 					payload.speed_cache_ttl_hours, payload.weight_purity, payload.weight_delay, payload.weight_speed,
 					payload.sticky_score_margin, payload.speed_min_mbps,
 					payload.concurrency, payload.min_valid_percent, payload.auto_reload,
-					payload.cron_all_profiles, payload.update_repo
+					payload.cron_all_profiles, payload.update_repo, payload.response_target
 				).then(function(res) {
 					saveBtn.disabled = false;
 					if (res && res.ok) {
 						self.state.config = res.config;
-						var stratChanged = res.config && (res.config.region_strategy !== prevStrat || res.config.ai_strategy !== prevAiStrat);
+						const stratChanged = res.config && (
+							res.config.region_strategy !== prevStrat ||
+							res.config.ai_strategy !== prevAiStrat ||
+							res.config.response_target !== prevTarget
+						);
 						var okText = stratChanged
-							? '设置已保存并同步定时任务（策略变更将在下次点击「检测此订阅」或定时巡检后立即生效，未过期缓存 0 流量秒算）'
+							? '设置已保存并同步定时任务，下次巡检时使用新策略和测试目标'
 							: '设置已保存并同步定时任务';
 						msgBox.appendChild(E('div', { 'class': 'nq-banner nq-ok', 'style': 'margin-top:10px;margin-bottom:0;' }, okText));
 						callStatus().then(function(st) {

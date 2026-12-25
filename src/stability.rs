@@ -1,6 +1,7 @@
 //! Each profile owns its history inside the atomically replaced order document.
 //! Keep only timestamps, a test-target discriminator and delay. A zero is an
 //! observed failure. A missing sample never implies failure.
+use crate::config::ResponseTarget;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,6 +14,15 @@ const TTL: u64 = 14 * 86_400;
 const DUPLICATE_SECS: u64 = 10;
 const MIN_SAMPLES: usize = 3;
 const FULL_CONFIDENCE: f64 = 8.0;
+pub const SLOW_MS: u32 = 1_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WebProbe {
+    pub target: ResponseTarget,
+    pub at: u64,
+    /// Zero means an attempted GET failed. An unattempted probe has no WebProbe.
+    pub ms: u32,
+}
 
 // Seconds since epoch, endpoint tag, delay in ms.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,12 +34,16 @@ pub struct History {
     regular: Vec<Sample>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ai: Vec<Sample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    web: Vec<Sample>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Stability {
     pub samples: usize,
     pub success_pct: f64,
+    #[serde(default)]
+    pub slow_pct: f64,
     pub jitter_ms: Option<f64>,
     pub penalty: f64,
 }
@@ -65,30 +79,33 @@ fn stats(series: &[Sample]) -> Option<Stability> {
         return None;
     }
     let mut successes = 0;
+    let mut slow = 0;
     let mut pairs = 0;
-    let (mut changes, mut baseline) = (0.0, 0.0);
+    let (mut changes, mut normalized) = (0.0, 0.0);
     for (i, &Sample(_, target, ms)) in series.iter().enumerate() {
         if ms == 0 {
             continue;
         }
         successes += 1;
+        slow += u32::from(ms >= SLOW_MS);
         // Never compare different endpoints or bridge a failed attempt.
         if let Some(&Sample(_, _, prev)) = series[..i].iter().rev().find(|s| s.1 == target) {
             if prev > 0 {
                 pairs += 1;
-                changes += f64::from(prev.abs_diff(ms));
-                baseline += (f64::from(prev) + f64::from(ms)) / 2.0;
+                let delta = f64::from(prev.abs_diff(ms));
+                let baseline = (f64::from(prev) + f64::from(ms)) * 0.5;
+                changes += delta;
+                // Bound each pair before averaging. A single spike should not
+                // exhaust the entire window's jitter penalty.
+                normalized += ((delta - 5.0).max(0.0) / baseline.max(100.0)).min(1.0);
             }
         }
     }
     let samples = series.len();
     let success = f64::from(successes) / samples as f64;
+    let slow_ratio = f64::from(slow) / samples as f64;
     let jitter = (pairs >= 2).then(|| changes / f64::from(pairs));
-    // Absolute floor avoids overreacting to a few ms on a fast link. A slow
-    // but steady long-haul link is not penalized for its higher baseline.
-    let jitter_ratio = jitter.map_or(0.0, |j| {
-        ((j - 5.0).max(0.0) / (baseline / f64::from(pairs)).max(100.0)).min(1.0)
-    });
+    let jitter_ratio = jitter.map_or(0.0, |_| normalized / f64::from(pairs));
     let confidence = if samples < MIN_SAMPLES {
         0.0
     } else {
@@ -97,14 +114,17 @@ fn stats(series: &[Sample]) -> Option<Stability> {
     Some(Stability {
         samples,
         success_pct: round1(100.0 * success),
+        slow_pct: round1(100.0 * slow_ratio),
         jitter_ms: jitter.map(round1),
-        penalty: round1(confidence * (35.0 * (1.0 - success) + 15.0 * jitter_ratio)),
+        penalty: round1(confidence * (
+            50.0 * (1.0 - success) + 20.0 * jitter_ratio + 25.0 * slow_ratio
+        )),
     })
 }
 
 impl History {
     pub fn is_empty(&self) -> bool {
-        self.regular.is_empty() && self.ai.is_empty()
+        self.regular.is_empty() && self.ai.is_empty() && self.web.is_empty()
     }
 
     pub fn regular(&self) -> Option<Stability> {
@@ -113,6 +133,24 @@ impl History {
 
     pub fn ai(&self) -> Option<Stability> {
         stats(&self.ai)
+    }
+
+    pub fn web(&self) -> Option<Stability> {
+        stats(&self.web)
+    }
+
+    pub fn record_web(&mut self, target: ResponseTarget, probe: Option<WebProbe>, now: u64) {
+        let Some(url) = target.url() else {
+            self.web.clear();
+            return;
+        };
+        // Keep the isolated GET separate even when the controller tests the same URL.
+        let tag = target_tag(url);
+        self.web.retain(|s| s.1 == tag);
+        if let Some(p) = probe.filter(|p| p.target == target) {
+            self.web.push(Sample(p.at, tag, p.ms));
+        }
+        compact(&mut self.web, now);
     }
 
     pub fn update(
@@ -126,6 +164,7 @@ impl History {
         let mut result = previous.cloned().unwrap_or_default();
         compact(&mut result.regular, now);
         compact(&mut result.ai, now);
+        compact(&mut result.web, now);
         if let Some(extra) = proxy.and_then(|p| p.get("extra")).and_then(Value::as_object) {
             for (url, info) in extra {
                 let series = if url == OPENAI_URL {
@@ -220,7 +259,7 @@ mod tests {
                 Some(600 + (t % 2) as u32 * 140));
         }
         assert_eq!(h.regular().unwrap().jitter_ms, Some(140.0));
-        assert_eq!(h.regular().unwrap().penalty, 15.0);
+        assert_eq!(h.regular().unwrap().penalty, 20.0);
         assert!(h.ai().unwrap().penalty < 5.0);
         for t in 9..=40 {
             h = History::update(Some(&h), None, t*100, t*100, Some(65), Some(520));
@@ -250,8 +289,70 @@ mod tests {
             for s in [h.regular().unwrap(), h.ai().unwrap()] {
                 assert_eq!(s.samples, 3);
                 assert_eq!(s.success_pct, 66.7);
-                assert_eq!(s.penalty, 4.4);
+                assert_eq!(s.penalty, 6.3);
             }
         }
+    }
+
+    #[test]
+    fn sustained_slow_success_differs_from_failure_and_sparse_data() {
+        let mut h = History::default();
+        for i in 1..=8 {
+            h = History::update(Some(&h), None, i * 60, i * 60, Some(3500), Some(0));
+        }
+        let slow = h.regular().unwrap();
+        assert_eq!((slow.success_pct, slow.slow_pct, slow.jitter_ms), (100.0, 100.0, Some(0.0)));
+        assert_eq!(slow.penalty, 25.0);
+        let failed = h.ai().unwrap();
+        assert_eq!((failed.success_pct, failed.slow_pct, failed.penalty), (0.0, 0.0, 50.0));
+        let mixed = stats(&[Sample(1, 1, 999), Sample(2, 1, 1000), Sample(3, 1, 0)]).unwrap();
+        assert_eq!((mixed.success_pct, mixed.slow_pct), (66.7, 33.3));
+        let old: Stability = serde_json::from_value(json!({
+            "samples":8, "success_pct":100, "jitter_ms":7.0, "penalty":0.3
+        })).unwrap();
+        assert_eq!(old.slow_pct, 0.0);
+    }
+
+    #[test]
+    fn isolated_get_window_is_bounded_and_resets_on_target_change_or_expiry() {
+        let g = ResponseTarget::Google;
+        let c = ResponseTarget::Cloudflare;
+        let mut h = History::default();
+        for i in 1..=20 {
+            let at = 60 * i;
+            let p = WebProbe { target: g, at, ms: if i <= 4 { 0 } else { 1250 } };
+            h.record_web(g, Some(p), at);
+            h.record_web(g, Some(p), at);
+        }
+        let web = h.web().unwrap();
+        assert_eq!((web.samples, web.success_pct, web.slow_pct), (16, 100.0, 100.0));
+        assert!(h.regular().is_none() && h.ai().is_none());
+        h.record_web(g, None, 1300);
+        assert_eq!(h.web().unwrap().samples, 16);
+        let p = WebProbe { target: c, at: 1400, ms: 0 };
+        h.record_web(c, Some(p), 1400);
+        assert_eq!(h.web().unwrap().samples, 1);
+        assert_eq!(h.web().unwrap().success_pct, 0.0);
+        let bytes = serde_json::to_string(&h).unwrap();
+        assert!(!bytes.contains("http"));
+        let mut new: History = serde_json::from_str(&bytes).unwrap();
+        new.record_web(c, None, 1401 + TTL);
+        assert!(new.is_empty());
+        h.record_web(ResponseTarget::Off, None, 1500);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn isolated_spike_is_lighter_than_repeated_stalls() {
+        let mut window = [Sample(1, 1, 100); 16];
+        window[5].2 = 3500;
+        let once = stats(&window).unwrap();
+        assert_eq!(once.jitter_ms, Some(453.3));
+        assert_eq!(once.slow_pct, 6.3);
+        assert!(once.penalty > 0.0 && once.penalty < 5.0);
+        for i in (1..16).step_by(2) {
+            window[i].2 = 3500;
+        }
+        assert!(stats(&window).unwrap().penalty > 30.0);
     }
 }

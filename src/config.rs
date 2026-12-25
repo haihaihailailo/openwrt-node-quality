@@ -90,6 +90,26 @@ impl AiStrategy {
     }
 }
 
+/// Only known, unauthenticated, bodyless HTTPS endpoints can be probed.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseTarget {
+    #[default]
+    Google,
+    Cloudflare,
+    Off,
+}
+
+impl ResponseTarget {
+    pub fn url(self) -> Option<&'static str> {
+        match self {
+            Self::Google => Some("https://www.google.com/generate_204"),
+            Self::Cloudflare => Some("https://cp.cloudflare.com/generate_204"),
+            Self::Off => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -102,6 +122,7 @@ pub struct AppConfig {
     pub max_cache_entries: usize,
     pub delay_penalty_ms: u32,
     pub region_strategy: RegionStrategy,
+    pub response_target: ResponseTarget,
     pub ai_strategy: AiStrategy,
     pub region_delay_gap_ms: u32,
     pub region_delay_ratio_pct: u32,
@@ -140,6 +161,7 @@ impl Default for AppConfig {
             max_cache_entries: 2000,
             delay_penalty_ms: 1500,
             region_strategy: RegionStrategy::WeightedFallback,
+            response_target: ResponseTarget::default(),
             ai_strategy: AiStrategy::PurityBalanced,
             region_delay_gap_ms: 50,
             region_delay_ratio_pct: 180,
@@ -472,6 +494,7 @@ mod tests {
         assert_eq!(cfg.cron_hour, 5);
         assert_eq!(cfg.delay_penalty_ms, 1200);
         assert_eq!(cfg.region_strategy, RegionStrategy::WeightedFallback);
+        assert_eq!(cfg.response_target, ResponseTarget::Google);
         assert_eq!(cfg.ai_strategy, AiStrategy::PurityBalanced);
         assert_eq!(cfg.region_delay_gap_ms, 50);
         assert_eq!(cfg.region_delay_ratio_pct, 180);
